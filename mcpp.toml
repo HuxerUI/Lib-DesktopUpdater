@@ -1,0 +1,41 @@
+[package]
+name     = "Lib-DesktopUpdater"
+version  = "0.1.0"
+standard = "c++23"
+
+# The library's public identity. huxerui.rules derives the resource namespace from it the way the CMake
+# declaration does, so both declarations project the same library. `name`, `id`, and `namespace` are the
+# identity `huxerui platform add` gives to the platform packages it writes.
+[package.metadata.huxerui]
+library   = "HuxerUI::DesktopUpdater"
+resources = "resources"
+name      = "DesktopUpdater"
+id        = "org.huxerui.lib.desktopupdater"
+namespace = "huxerui::desktopupdater"
+# Keep the public import name DesktopUpdater while the package retains its Lib-DesktopUpdater identity.
+cpp_modules_gen = false
+
+[dependencies]
+huxerui.huxerui = { version = "0.7.0", override = true }
+huxerui.archive = { git = "https://github.com/HuxerUI/Lib-Archive.git", rev = "badfa77fbaef503a43ad6c969b4977815dae6f4c" }
+
+[targets.huxerui_desktopupdater]
+kind = "lib"
+
+# The module an mcpp consumer imports; a CMake consumer includes the headers.
+[lib]
+path = "modules/DesktopUpdater.cppm"
+
+[build]
+# huxerui.rules selects the sources and transforms composables.
+sources      = []
+include_dirs = ["include", "src"]
+
+[target.'cfg(os = "windows")'.build]
+defines = ["NOMINMAX", "WIN32_LEAN_AND_MEAN"]
+
+[target.'cfg(os = "windows")'.runtime]
+libraries = ["wintrust", "crypt32"]
+
+[target.'cfg(os = "macos")'.runtime]
+frameworks = ["CoreFoundation", "Security"]

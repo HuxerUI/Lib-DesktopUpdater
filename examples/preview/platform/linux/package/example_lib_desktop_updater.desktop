@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Lib-DesktopUpdater Preview
+Exec=example_lib_desktop_updater
+Icon=example_lib_desktop_updater
+Categories=Utility;
+Terminal=false

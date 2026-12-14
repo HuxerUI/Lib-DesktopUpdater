@@ -1,0 +1,24 @@
+// The build program: huxerui.rules arrives through the huxerui dependency and schedules the composable transform
+// for the library's sources and the resource compiler for its resources.
+
+import std;
+import mcpp;
+import huxerui.rules;
+
+int main() {
+    const std::string_view os = mcpp::target_os();
+    const std::string_view env = mcpp::target_env();
+    const std::string root = mcpp::manifest_dir();
+
+    if (os == "windows") {
+        mcpp::source((root + "/platform/windows/src/updater_windows.cpp").c_str());
+    } else if (os == "macos") {
+        mcpp::source((root + "/platform/macos/src/updater_macos.cpp").c_str());
+    } else if (os == "linux" && env != "android") {
+        mcpp::source((root + "/platform/linux/src/updater_linux.cpp").c_str());
+    } else {
+        mcpp::source((root + "/platform/unsupported/src/updater_unsupported.cpp").c_str());
+    }
+
+    return huxerui::rules::configure({}) ? 0 : 1;
+}
