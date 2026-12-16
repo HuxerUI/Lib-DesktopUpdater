@@ -38,9 +38,10 @@ endif ()
 # Always compile and run the non-desktop unsupported backend contract on host CI.
 add_executable(desktopupdater_unsupported_tests
         unsupported_platform_test.cpp
-        "${PROJECT_SOURCE_DIR}/platform/unsupported/src/updater_unsupported.cpp"
+        "${PROJECT_SOURCE_DIR}/src/updater_unsupported.cpp"
         "${PROJECT_SOURCE_DIR}/src/semver.cpp"
 )
+target_compile_definitions(desktopupdater_unsupported_tests PRIVATE HUXERUI_DESKTOPUPDATER_FORCE_UNSUPPORTED=1)
 target_compile_features(desktopupdater_unsupported_tests PRIVATE cxx_std_20)
 set_target_properties(desktopupdater_unsupported_tests PROPERTIES CXX_EXTENSIONS OFF)
 target_include_directories(desktopupdater_unsupported_tests PRIVATE

@@ -11,9 +11,6 @@ endif ()
 project(desktop_updater VERSION 0.1.0 LANGUAGES NONE)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/HuxerUIProject.cmake")
-if (HUXERUI_PROJECT_PLAN_ONLY)
-    return()
-endif ()
 
 file(GLOB_RECURSE LIBRARY_SOURCE_FILES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
@@ -42,25 +39,22 @@ elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
             "${CMAKE_CURRENT_SOURCE_DIR}/platform/linux/src/*.cxx"
     )
     list(APPEND LIBRARY_SOURCE_FILES ${LIBRARY_LINUX_SOURCE_FILES})
-else ()
-    file(GLOB_RECURSE LIBRARY_UNSUPPORTED_SOURCE_FILES CONFIGURE_DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/unsupported/src/*.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/unsupported/src/*.cc"
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/unsupported/src/*.cxx"
-    )
-    list(APPEND LIBRARY_SOURCE_FILES ${LIBRARY_UNSUPPORTED_SOURCE_FILES})
 endif ()
 
 huxerui_add_library(huxerui_desktopupdater
         SOURCES
             ${LIBRARY_SOURCE_FILES}
-        RESOURCES
-            resources
-        RESOURCE_NAMESPACE
-            huxerui_desktopupdater
+        PUBLIC_INCLUDES
+            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+            "$<INSTALL_INTERFACE:include>"
 )
 
 add_library(HuxerUI::DesktopUpdater ALIAS huxerui_desktopupdater)
+
+huxerui_add_resources(huxerui_desktopupdater
+        ROOT resources
+        NAMESPACE huxerui_desktopupdater
+)
 
 # Reuse HuxerUI::Archive for safe ZIP / TAR.GZ extraction (MacOsAppZip, PortableZip, LinuxAppImage archives).
 if (NOT TARGET HuxerUI::Archive)
@@ -86,10 +80,7 @@ set_target_properties(huxerui_desktopupdater PROPERTIES
         POSITION_INDEPENDENT_CODE ON
 )
 target_compile_features(huxerui_desktopupdater PUBLIC cxx_std_20)
-target_include_directories(huxerui_desktopupdater PUBLIC
-        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
-        "$<INSTALL_INTERFACE:include>"
-        PRIVATE
+target_include_directories(huxerui_desktopupdater PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 

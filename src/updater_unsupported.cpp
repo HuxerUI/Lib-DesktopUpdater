@@ -1,8 +1,11 @@
-#include "updater_internal.h"
-
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
+
+#if defined(HUXERUI_DESKTOPUPDATER_FORCE_UNSUPPORTED) || \
+    (!defined(_WIN32) && !(defined(__linux__) && !defined(__ANDROID__)) && !(defined(__APPLE__) && !TARGET_OS_IPHONE))
+
+#include "updater_internal.h"
 
 namespace huxerui::desktopupdater::detail {
 
@@ -53,3 +56,5 @@ UpdateResult<void> PlatformLaunchHandoff(const PlatformHandoffRequest&) {
 void PlatformCleanupBackup(const PersistedUpdateState&) noexcept {}
 
 } // namespace huxerui::desktopupdater::detail
+
+#endif

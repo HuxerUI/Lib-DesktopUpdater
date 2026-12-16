@@ -16,8 +16,6 @@ int main() {
         mcpp::source((root + "/platform/macos/src/updater_macos.cpp").c_str());
     } else if (os == "linux" && env != "android") {
         mcpp::source((root + "/platform/linux/src/updater_linux.cpp").c_str());
-    } else {
-        mcpp::source((root + "/platform/unsupported/src/updater_unsupported.cpp").c_str());
     }
 
     return huxerui::rules::configure({}) ? 0 : 1;
