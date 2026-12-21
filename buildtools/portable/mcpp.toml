@@ -1,0 +1,8 @@
+[package]
+name = "desktopupdater-packaging"
+namespace = "huxerui"
+version = "0.1.0"
+standard = "c++23"
+
+[lib]
+path = "src/packaging.cppm"

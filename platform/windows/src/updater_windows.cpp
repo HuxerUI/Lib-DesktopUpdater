@@ -337,6 +337,7 @@ UpdaterCapabilities PlatformProbeCapabilities() noexcept {
   };
   caps.can_check = true;
   caps.can_download = true;
+  caps.can_verify = true;
   caps.can_verify_os_code_sign = true;
   caps.requires_elevation_possible = true;
 
@@ -346,6 +347,8 @@ UpdaterCapabilities PlatformProbeCapabilities() noexcept {
     caps.unsupported_reason = "Application is packaged as MSIX / Microsoft Store and managed externally";
   } else {
     caps.install_origin = InstallOrigin::SelfManaged;
+    caps.can_restart = true;
+    caps.installable_formats = caps.supported_formats;
     caps.can_install = true;
   }
   return caps;
@@ -361,8 +364,9 @@ std::optional<std::uint64_t> PlatformAvailableDiskSpace(const File& directory) n
   return static_cast<std::uint64_t>(free_avail.QuadPart);
 }
 
-void PlatformTightenDirectoryPermissions(const File&) noexcept {
+bool PlatformTightenDirectoryPermissions(const File&) noexcept {
   // User-profile AppData\Local cache already inherits per-user ACLs on Windows.
+  return true;
 }
 
 UpdateResult<PlatformVerificationResult> PlatformVerifyStagedPackage(
@@ -386,7 +390,7 @@ UpdateResult<PlatformVerificationResult> PlatformVerifyStagedPackage(
   if (release.asset.format == PackageFormat::PortableZip || release.asset.format == PackageFormat::TarGzip) {
     const File verify_dir = staging_root.Child("verify-extract");
     if (verify_dir.IsDirectory()) verify_dir.DeleteRecursively();
-    auto extracted = ExtractArchiveSafely(staged_file, verify_dir, policy.max_package_bytes);
+    auto extracted = ExtractPortablePayload(staged_file, verify_dir, policy.max_package_bytes, release.asset.format);
     verify_dir.DeleteRecursively();
     if (!extracted.Succeeded()) {
       return UpdateResult<PlatformVerificationResult>::Failure(extracted.Error());
@@ -474,15 +478,9 @@ UpdateResult<void> PlatformLaunchHandoff(const PlatformHandoffRequest& request) 
     }
     const File extract_dir = request.staging_root.Child("extracted").Child(request.release.version.ToString());
     if (extract_dir.IsDirectory()) extract_dir.DeleteRecursively();
-    auto extracted = ExtractArchiveSafely(request.staged_file, extract_dir, 1024ull << 20);
-    if (!extracted.Succeeded()) return extracted;
-
-    // Unwrap single top-level directory inside archive if present.
-    File payload_root = extract_dir;
-    if (auto children = extract_dir.ListChildren();
-        children.Succeeded() && children.Value().size() == 1 && children.Value()[0].IsDirectory()) {
-      payload_root = children.Value()[0];
-    }
+    auto extracted = ExtractPortablePayload(request.staged_file, extract_dir, request.max_package_bytes, request.release.asset.format);
+    if (!extracted.Succeeded()) return UpdateResult<void>::Failure(extracted.Error());
+    const auto& payload_root = extracted.Value();
 
     const std::filesystem::path app_dir = std::filesystem::path(exe_path).parent_path();
     const File backup_dir = request.staging_root.Child("backup-" + request.current_version.ToString());

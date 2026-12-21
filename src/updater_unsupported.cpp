@@ -37,7 +37,7 @@ std::optional<std::uint64_t> PlatformAvailableDiskSpace(const File&) noexcept {
   return std::nullopt;
 }
 
-void PlatformTightenDirectoryPermissions(const File&) noexcept {}
+bool PlatformTightenDirectoryPermissions(const File&) noexcept { return false; }
 
 UpdateResult<PlatformVerificationResult> PlatformVerifyStagedPackage(
     const File&,

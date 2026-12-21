@@ -235,6 +235,7 @@ UpdaterCapabilities PlatformProbeCapabilities() noexcept {
   };
   caps.can_check = true;
   caps.can_download = true;
+  caps.can_verify = true;
   caps.can_verify_os_code_sign = true;
 
   const auto app_path = CurrentAppBundlePath();
@@ -270,6 +271,8 @@ UpdaterCapabilities PlatformProbeCapabilities() noexcept {
   }
 
   caps.install_origin = InstallOrigin::SelfManaged;
+  caps.can_restart = true;
+  caps.installable_formats = {PackageFormat::MacOsDmg, PackageFormat::MacOsAppZip};
   caps.can_install = true;
   return caps;
 }
@@ -280,8 +283,8 @@ std::optional<std::uint64_t> PlatformAvailableDiskSpace(const File& directory) n
   return static_cast<std::uint64_t>(st.f_bavail) * static_cast<std::uint64_t>(st.f_frsize);
 }
 
-void PlatformTightenDirectoryPermissions(const File& directory) noexcept {
-  chmod(directory.Path().c_str(), 0700);
+bool PlatformTightenDirectoryPermissions(const File& directory) noexcept {
+  return chmod(directory.Path().c_str(), 0700) == 0;
 }
 
 UpdateResult<PlatformVerificationResult> PlatformVerifyStagedPackage(

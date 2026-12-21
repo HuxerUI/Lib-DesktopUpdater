@@ -15,8 +15,18 @@ namespace = "huxerui::desktopupdater"
 # Keep the public import name DesktopUpdater while the package retains its Lib-DesktopUpdater identity.
 cpp_modules_gen = false
 
+[build-dependencies]
+desktopupdater-packaging = { path = "buildtools/portable", host-module = true, reexport = true }
+
 [dependencies]
 huxerui.huxerui = { version = "0.7.0", override = true }
+
+# The published Archive package uses native mcpp codec targets. This keeps the
+# Linux resource deployment edges independent of CMake prepare actions (#702).
+[target.'cfg(all(os = "linux", not(env = "android")))'.dependencies]
+huxerui.archive = "0.1.1"
+
+[target.'cfg(not(all(os = "linux", not(env = "android"))))'.dependencies]
 huxerui.archive = { git = "https://github.com/HuxerUI/Lib-Archive.git", rev = "badfa77fbaef503a43ad6c969b4977815dae6f4c" }
 
 [targets.huxerui_desktopupdater]
@@ -39,3 +49,6 @@ libraries = ["wintrust", "crypt32"]
 
 [target.'cfg(os = "macos")'.runtime]
 frameworks = ["CoreFoundation", "Security"]
+
+[target.'cfg(all(os = "linux", not(env = "android")))'.runtime]
+libraries = ["dl"]

@@ -42,7 +42,7 @@ class UpdaterService;
 ///
 /// Task cancellation suppresses result delivery following the SDK TaskScope contract and is not represented here.
 enum class UpdateErrorCode {
-  /// The host platform (such as Android, iOS, or Web) or install origin (such as MSIX, Mac App Store, deb/rpm,
+  /// The host platform (such as Android, iOS, or Web) or install origin (such as MSIX, Mac App Store,
   /// Flatpak, or Snap) does not support self-updating.
   Unsupported,
   /// A caller-supplied configuration, URL, public key, version, or option violates API requirements.
@@ -81,6 +81,32 @@ enum class UpdateErrorCode {
   RollbackFailed,
   /// A local filesystem or stream I/O operation failed.
   Io,
+  /// Installation was declined by the user or the application.
+  Cancelled,
+  /// Polkit denied the requested operation.
+  AuthorizationFailed,
+  /// pkexec or a desktop authorization agent is unavailable.
+  AuthorizationUnavailable,
+  /// Another transaction holds the system package database lock.
+  PackageManagerBusy,
+  /// The package manager reported unsatisfied dependencies.
+  DependenciesMissing,
+  /// The requested GitHub resource may require a token.
+  AuthenticationRequired,
+  /// The server rejected the token or denied access.
+  AuthenticationFailed,
+  /// GitHub hid the repository or it does not exist.
+  RepositoryUnavailable,
+  /// The repository is visible but the requested release is missing or hidden.
+  ReleaseUnavailable,
+  /// A GitHub release asset is missing or hidden.
+  AssetUnavailable,
+  /// The API reported a rate limit.
+  RateLimited,
+  /// A redirected asset URL remained unavailable after renewal.
+  DownloadUrlExpired,
+  /// The transfer was incomplete or its response range was inconsistent.
+  DownloadInterrupted,
 };
 
 /// @brief An updater failure with a portable category and optional underlying SDK diagnostics.
@@ -89,7 +115,7 @@ struct UpdateError {
   UpdateErrorCode code = UpdateErrorCode::Io;
   /// Human-readable English diagnostic text; do not parse it as a stable machine identifier.
   std::string message;
-  /// HTTP response status code when code is UpdateErrorCode::HttpStatus.
+  /// HTTP response status code for server errors.
   std::optional<int> http_status;
   /// Underlying SDK filesystem or stream error when available.
   std::optional<IoError> io_error;
@@ -167,6 +193,10 @@ enum class PackageFormat {
   PortableZip,
   /// Compressed TAR.GZ archive (.tar.gz or .tgz) safely extracted via HuxerUI::Archive.
   TarGzip,
+  /// Debian binary package upgraded by dpkg.
+  LinuxDeb,
+  /// RPM binary package upgraded by rpm.
+  LinuxRpm,
 };
 
 /// @brief Converts a PlatformKind to its canonical lowercase manifest identifier.
@@ -188,13 +218,16 @@ std::string_view ToString(PackageFormat format) noexcept;
 enum class InstallOrigin {
   /// Self-managed desktop installation eligible for installer handoff or atomic in-place replacement.
   SelfManaged,
-  /// Managed externally by an OS store or package manager (MSIX, Mac App Store, deb/rpm, Flatpak, or Snap).
+  /// Managed externally by an OS store or package manager (MSIX, Mac App Store, Flatpak, or Snap).
   ExternallyManaged,
   /// Running from a read-only location or under macOS App Translocation.
   ReadOnlyLocation,
   /// Running on an unsupported non-desktop host (Android, iOS, or Web).
   UnsupportedHost,
 };
+
+/// Linux installation evidence, independent of write permissions or authorization availability.
+enum class LinuxInstallSource { Unknown, AppImage, Deb, Rpm, Portable, Flatpak, Snap, External };
 
 /// @brief Snapshot of runtime capabilities and host environment detected for the running application.
 ///
@@ -220,6 +253,24 @@ struct UpdaterCapabilities {
   bool requires_elevation_possible = false;
   /// Human-readable explanation when self-updating or installation is unavailable; empty when fully supported.
   std::string unsupported_reason;
+  /// Whether download verification is implemented.
+  bool can_verify = false;
+  /// Whether the platform can schedule an application relaunch.
+  bool can_restart = false;
+  /// Subset of supported_formats with installation support for this running application.
+  std::vector<PackageFormat> installable_formats;
+  /// Linux-specific installation type, Unknown elsewhere.
+  LinuxInstallSource linux_source = LinuxInstallSource::Unknown;
+  /// System package owning the running executable, when positively identified.
+  std::string installed_package;
+  /// Installed native version, including package revision and epoch where applicable.
+  std::string installed_package_version;
+  /// Machine-readable reason for unavailable installation.
+  std::optional<UpdateErrorCode> install_error;
+  /// Validated Linux portable installation root. Unmarked directories remain download-only.
+  std::optional<File> portable_root;
+  /// Application identity declared by the local portable distribution.
+  std::string portable_id;
 
   bool operator==(const UpdaterCapabilities&) const = default;
 };
@@ -256,6 +307,22 @@ struct GitHubReleasesSource {
   std::function<bool(std::string_view asset_name, PlatformKind, Architecture, PackageFormat)> asset_filter;
 };
 
+/// Stable release asset identity from GitHub metadata. Contains no credentials or redirect URLs.
+struct GitHubAsset {
+  /// Numeric GitHub asset identifier.
+  std::uint64_t id = 0;
+  /// API endpoint derived from the configured repository and id.
+  std::string api_url;
+  /// Original filename.
+  std::string name;
+  /// GitHub-reported size, independent of the signed manifest size.
+  std::optional<std::uint64_t> size;
+  /// GitHub-reported digest including algorithm prefix, when present.
+  std::string digest;
+
+  bool operator==(const GitHubAsset&) const = default;
+};
+
 /// @brief Metadata describing one downloadable update artifact matched to a desktop target.
 struct ReleaseAsset {
   /// Target desktop operating system.
@@ -276,6 +343,8 @@ struct ReleaseAsset {
   std::optional<std::string> key_id;
   /// Optional macOS CFBundleIdentifier override; defaults to the running application's bundle identifier.
   std::optional<std::string> expected_bundle_id;
+  /// Populated for assets resolved through GitHub Releases.
+  std::optional<GitHubAsset> github_asset;
 
   bool operator==(const ReleaseAsset&) const = default;
 };
@@ -388,6 +457,8 @@ struct UpdaterConfig {
   std::chrono::milliseconds request_timeout = std::chrono::seconds{30};
   /// Positive maximum idle interval between response chunks during package download. Defaults to 60 seconds.
   std::chrono::milliseconds download_idle_timeout = std::chrono::seconds{60};
+  /// Restrict feed selection to one supported format. Cannot override installation ownership.
+  std::optional<PackageFormat> preferred_format;
 };
 
 /// @brief Outcome of CheckForUpdateAsync().
@@ -466,24 +537,42 @@ enum class WindowsInstallerUiMode {
   Quiet,
 };
 
+/// Successful outcome delivered to InstallOptions::after_install.
+enum class InstallStatus {
+  /// A detached installer or swap helper has been launched.
+  HandoffStarted,
+  /// The package manager completed successfully and relaunch is scheduled.
+  Installed,
+  /// The package manager completed successfully. Restart manually to use the new version.
+  RestartRequired,
+};
+
 /// @brief Options controlling installation trigger, application shutdown, and restart handoff.
 struct InstallOptions {
   /// Automatically relaunch the application after installation or atomic replacement succeeds.
   bool relaunch_after_install = true;
-  /// Automatically invoke ApplicationHandle::Quit() once the detached handoff process is armed.
+  /// Automatically invoke ApplicationHandle::Quit() after successful native installation or detached handoff.
   bool quit_application = true;
   /// UI mode passed to the Windows WiX Burn setup executable. Ignored on macOS and Linux.
   WindowsInstallerUiMode windows_ui_mode = WindowsInstallerUiMode::Interactive;
   /// Optional async callback invoked on the application thread before arming the platform handoff and quitting.
   /// Flush unsaved state here; returning false cancels the handoff without modifying files or exiting.
   std::function<Task<bool>()> before_quit;
+  /// Application-thread preparation before before_quit and authorization. Return false to cancel.
+  std::function<Task<bool>()> before_install;
+  /// Application-thread completion after preparation begins, before any Quit request.
+  /// Restore paused work here on failure. Must not throw.
+  std::function<void(const UpdateResult<InstallStatus>&)> after_install;
+  /// Linux portable startup observation window in seconds (0 to 3600). Early abnormal exit rolls back unless health was confirmed.
+  /// Zero observes exec failure only. A running application is never killed on timeout.
+  std::chrono::seconds portable_startup_timeout{30};
 };
 
 /// @brief Persisted outcome of the previous update attempt, observed after restart.
 enum class PostUpdateStatus {
   /// No recent update attempt is recorded.
   None,
-  /// The previous update completed and launched the updated version.
+  /// The previous update completed. A native system upgrade may still need an application restart.
   Succeeded,
   /// The update failed during replacement and the previous version was restored automatically.
   RolledBack,
@@ -523,6 +612,10 @@ enum class UpdaterPhase {
   Installing,
   /// The most recent operation ended with an UpdateError.
   Failed,
+  /// A native system package transaction completed successfully.
+  Installed,
+  /// The running application needs a manual restart.
+  RestartRequired,
 };
 
 /// @brief Computes the lowercase 64-character hexadecimal SHA-256 digest of an in-memory buffer.
@@ -603,7 +696,7 @@ public:
   DesktopUpdater& operator=(DesktopUpdater&&) = delete;
 
   /// @brief Reports host platform, architecture, install origin, and supported operations without performing I/O.
-  /// @return Immutable capability snapshot captured for the running application.
+  /// @return Host capabilities restricted by the current preferred format.
   UpdaterCapabilities Capabilities() const noexcept;
 
   /// @brief Returns the current coarse lifecycle phase of the updater state machine.
@@ -632,7 +725,7 @@ public:
   ///
   /// Streams the package over HttpClient with optional HTTP Range resume, verifies SHA-256 and Ed25519 signatures,
   /// and runs platform package and native code-signature validation (Windows Authenticode, macOS SecStaticCode and
-  /// Bundle/Team ID check, Linux ELF validation, or HuxerUI::Archive verification).
+  /// Bundle/Team ID check, Linux ELF or native package checks, or HuxerUI::Archive verification).
   /// @param release Candidate release obtained from CheckForUpdateAsync().
   /// @param progress Optional application-thread callback receiving monotonic DownloadProgress snapshots.
   /// @param options Download behavior such as enabling partial-file resume.
@@ -649,9 +742,9 @@ public:
   /// modification. Executes options.before_quit on the application thread before spawning the detached handoff
   /// helper; returning false from before_quit aborts handoff without modifying files or quitting.
   /// @param staged Verified StagedUpdate handle produced by DownloadAndVerifyAsync() on this service instance.
-  /// @param options Relaunch, shutdown, Windows installer UI mode, and before_quit options.
-  /// @return A lazy Task yielding success once handoff is armed (and Quit() requested if enabled), or an UpdateError
-  /// if verification, pre-quit confirmation, or helper launch fails.
+  /// @param options Relaunch, shutdown, Windows installer UI mode, and lifecycle callbacks.
+  /// @return Success once native installation completes or detached handoff is armed. On failure the process
+  /// stays alive. Inspect after_install for restart status before an automatic Quit request.
   /// @pre Call and await on the application's thread.
   Task<UpdateResult<void>> InstallAndRestartAsync(const StagedUpdate& staged, InstallOptions options = {}) const;
 
@@ -661,7 +754,8 @@ public:
 
   /// @brief Marks the current launch as healthy and asynchronously removes previous-version backups and staging state.
   ///
-  /// Call after application startup succeeds to reclaim disk space from `.bak` backups left for rollback.
+  /// Call after application startup succeeds. On Linux portable installations this ends startup
+  /// observation and releases the previous directory. Failed versions remain available for recovery.
   /// @return A lazy Task that completes once backup and state cleanup finishes.
   Task<void> ConfirmUpdateHealthAsync() const;
 

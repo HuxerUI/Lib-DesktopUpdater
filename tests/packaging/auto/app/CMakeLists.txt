@@ -1,0 +1,11 @@
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/main.cpp" "int main() { return 0; }\n")
+foreach (target IN ITEMS product unrelated helper)
+    add_executable("${target}" "${CMAKE_CURRENT_BINARY_DIR}/main.cpp")
+endforeach ()
+set_target_properties(product PROPERTIES OUTPUT_NAME different-entry)
+set_target_properties(product unrelated PROPERTIES HUXERUI_APPLICATION_INSTALL_COMPONENT Application)
+target_link_libraries(product PRIVATE HuxerUI::DesktopUpdater)
+target_link_libraries(helper PRIVATE HuxerUI::DesktopUpdater)
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/huxerui-integration/product/$<CONFIG>/app.json"
+        CONTENT [=[{"bundleIdentifier":"org.example.auto"}]=])
+install(TARGETS product RUNTIME DESTINATION usr/bin COMPONENT Application)

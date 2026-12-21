@@ -30,6 +30,8 @@ int main() {
   CHECK(!caps.can_check);
   CHECK(!caps.can_download);
   CHECK(!caps.can_install);
+  CHECK(!caps.can_restart && !caps.can_verify);
+  CHECK(caps.installable_formats.empty());
   CHECK(!caps.can_verify_os_code_sign);
   CHECK(!caps.requires_elevation_possible);
   CHECK(!caps.unsupported_reason.empty());
