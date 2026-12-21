@@ -6,6 +6,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -147,10 +148,8 @@ struct GitHubReleaseCandidate {
   std::string release_notes;
   std::optional<std::string> html_url;
 
-  struct AssetEntry {
-    std::string name;
+  struct AssetEntry : GitHubAsset {
     std::string download_url;
-    std::optional<std::uint64_t> size;
   };
   std::vector<AssetEntry> assets;
 };
@@ -185,6 +184,12 @@ UpdateResult<void> ExtractArchiveSafely(
     const File& destination_directory,
     std::uint64_t max_output_bytes);
 
+UpdateResult<std::string> ComputeFileSha256Sync(const File& file, std::stop_token stop = {});
+
+/// Extract a flat portable distribution or one enclosing directory using the configured size limit.
+UpdateResult<File> ExtractPortablePayload(const File& archive, const File& destination, std::uint64_t limit,
+                                           PackageFormat format);
+
 struct PersistedUpdateState {
   PostUpdateStatus status = PostUpdateStatus::None;
   std::optional<SemVer> from_version;
@@ -196,6 +201,7 @@ struct PersistedUpdateState {
 
 File DefaultStateFile(const File& staging_root);
 PersistedUpdateState LoadPersistedState(const File& state_file);
+std::string SerializeState(const PersistedUpdateState& state);
 bool SavePersistedState(const File& state_file, const PersistedUpdateState& state);
 
 struct PlatformVerificationResult {
@@ -211,6 +217,12 @@ struct PlatformHandoffRequest {
   File staging_root;
   File state_file;
   InstallOptions options;
+  std::string verified_sha256;
+  std::uint64_t verified_size = 0;
+  bool* restart_scheduled = nullptr;
+  std::uint64_t max_package_bytes = 1024ull << 20;
+  std::optional<File> portable_root;
+  std::string portable_id;
 };
 
 /// Probes host OS, CPU arch, install origin, supported formats, and permissions.
@@ -220,7 +232,7 @@ UpdaterCapabilities PlatformProbeCapabilities() noexcept;
 std::optional<std::uint64_t> PlatformAvailableDiskSpace(const File& directory) noexcept;
 
 /// Restricts permissions on a staging directory (e.g., 0700 on POSIX).
-void PlatformTightenDirectoryPermissions(const File& directory) noexcept;
+bool PlatformTightenDirectoryPermissions(const File& directory) noexcept;
 
 /// Verifies OS-native code signature and package structure (WinVerifyTrust / macOS DMG+CodeSign / Linux ELF / Archive).
 UpdateResult<PlatformVerificationResult> PlatformVerifyStagedPackage(
@@ -229,8 +241,8 @@ UpdateResult<PlatformVerificationResult> PlatformVerifyStagedPackage(
     const VerificationPolicy& policy,
     const File& staging_root);
 
-/// Prepares and launches the detached platform installer / atomic swapper waiting on current PID exit.
-/// Must NOT call Quit() itself; DesktopUpdater invokes before_quit and Quit() after this returns Success.
+/// Waits for a native transaction or launches a detached installer / swapper.
+/// The caller owns lifecycle callbacks and requests Quit only after success.
 UpdateResult<void> PlatformLaunchHandoff(const PlatformHandoffRequest& request);
 
 /// Cleans up platform backup artifacts after ConfirmUpdateHealthAsync().

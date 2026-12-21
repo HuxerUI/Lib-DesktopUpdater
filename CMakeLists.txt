@@ -50,6 +50,7 @@ huxerui_add_library(huxerui_desktopupdater
 )
 
 add_library(HuxerUI::DesktopUpdater ALIAS huxerui_desktopupdater)
+include("${CMAKE_CURRENT_SOURCE_DIR}/buildtools/portable/DesktopUpdaterPackaging.cmake")
 
 huxerui_add_resources(huxerui_desktopupdater
         ROOT resources
@@ -96,7 +97,7 @@ elseif (APPLE AND NOT IOS)
     )
 elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
     find_package(Threads REQUIRED)
-    target_link_libraries(huxerui_desktopupdater PRIVATE Threads::Threads)
+    target_link_libraries(huxerui_desktopupdater PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 endif ()
 
 if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILING)

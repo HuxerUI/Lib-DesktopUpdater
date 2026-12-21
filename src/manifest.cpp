@@ -95,6 +95,8 @@ std::optional<PackageFormat> InferFormatFromAssetName(std::string_view name, Pla
       if (EndsWithInsensitive(name, ".tar.gz") || EndsWithInsensitive(name, ".tgz")) return PackageFormat::TarGzip;
       return std::nullopt;
     case PlatformKind::Linux:
+      if (EndsWithInsensitive(name, ".deb")) return PackageFormat::LinuxDeb;
+      if (EndsWithInsensitive(name, ".rpm") && !EndsWithInsensitive(name, ".src.rpm")) return PackageFormat::LinuxRpm;
       if (EndsWithInsensitive(name, ".appimage")) return PackageFormat::LinuxAppImage;
       if (EndsWithInsensitive(name, ".tar.gz") || EndsWithInsensitive(name, ".tgz")) return PackageFormat::TarGzip;
       if (EndsWithInsensitive(name, ".zip")) return PackageFormat::PortableZip;
@@ -147,6 +149,7 @@ int FormatPriorityForPlatform(PackageFormat fmt, PlatformKind platform) {
     if (fmt == PackageFormat::MacOsAppZip) return 70;
     if (fmt == PackageFormat::TarGzip) return 20;
   } else if (platform == PlatformKind::Linux) {
+    if (fmt == PackageFormat::LinuxDeb || fmt == PackageFormat::LinuxRpm) return 120;
     if (fmt == PackageFormat::LinuxAppImage) return 100;
     if (fmt == PackageFormat::TarGzip) return 40;
     if (fmt == PackageFormat::PortableZip) return 20;
@@ -187,10 +190,14 @@ std::optional<GitHubReleaseCandidate> ParseSingleGitHubRelease(const JsonValue& 
       if (!item.IsObject()) continue;
       const auto* name = item.Find("name");
       const auto* url = item.Find("browser_download_url");
-      if (!name || !name->AsString() || !url || !url->AsString()) continue;
+      if (!name || !name->AsString() || name->AsString()->empty()) continue;
       GitHubReleaseCandidate::AssetEntry entry;
       entry.name = std::string(*name->AsString());
-      entry.download_url = std::string(*url->AsString());
+      if (url && url->AsString()) entry.download_url = *url->AsString();
+      if (const auto* id = item.Find("id")) entry.id = id->AsUInt64().value_or(0);
+      if (const auto* api = item.Find("url"); api && api->AsString()) entry.api_url = *api->AsString();
+      if (const auto* digest = item.Find("digest"); digest && digest->AsString()) entry.digest = *digest->AsString();
+      if (entry.download_url.empty() && !entry.id) continue;
       if (const auto* sz = item.Find("size"); sz && sz->AsUInt64()) {
         entry.size = *sz->AsUInt64();
       }
@@ -204,8 +211,9 @@ std::optional<GitHubReleaseCandidate> ParseSingleGitHubRelease(const JsonValue& 
 
 UpdateResult<void> ValidateUrlAgainstPolicy(std::string_view url, const VerificationPolicy& policy) {
   const auto parsed = Uri::Parse(url);
-  if (!parsed) {
-    return Fail<void>(UpdateErrorCode::InvalidArgument, "Invalid update URL: " + std::string(url));
+  if (!parsed || !parsed->Authority() || parsed->Authority()->find('@') != std::string_view::npos ||
+      url.find_first_of("\\\r\n\t ") != std::string_view::npos || url.find('\0') != std::string_view::npos) {
+    return Fail<void>(UpdateErrorCode::InvalidArgument, "Invalid update URL");
   }
   const std::string scheme = ToLowerAscii(parsed->Scheme());
   if (scheme != "https" && scheme != "http") {
@@ -228,7 +236,7 @@ UpdateResult<void> ValidateUrlAgainstPolicy(std::string_view url, const Verifica
     }
     if (!allowed) {
       return Fail<void>(UpdateErrorCode::InvalidArgument,
-                        "Update URL host '" + host + "' is not in VerificationPolicy::allowed_hosts");
+                        "Update URL host is not in VerificationPolicy::allowed_hosts");
     }
   }
   return UpdateResult<void>::Success();
@@ -257,6 +265,8 @@ std::optional<PackageFormat> ParsePackageFormat(std::string_view text) noexcept 
   const std::string s = ToLowerAscii(text);
   if (s == "windows_setup_exe" || s == "setup_exe" || s == "exe") return PackageFormat::WindowsSetupExe;
   if (s == "macos_dmg" || s == "dmg") return PackageFormat::MacOsDmg;
+  if (s == "linux_deb" || s == "deb") return PackageFormat::LinuxDeb;
+  if (s == "linux_rpm" || s == "rpm") return PackageFormat::LinuxRpm;
   if (s == "linux_appimage" || s == "appimage") return PackageFormat::LinuxAppImage;
   if (s == "macos_app_zip" || s == "app_zip") return PackageFormat::MacOsAppZip;
   if (s == "portable_zip" || s == "zip") return PackageFormat::PortableZip;
@@ -446,12 +456,18 @@ std::optional<std::pair<GitHubReleaseCandidate::AssetEntry, PackageFormat>> Matc
     if (source.asset_filter) {
       if (!source.asset_filter(asset.name, env.platform, env.architecture, *fmt)) continue;
     } else {
-      if (NameConflictsWithPlatform(asset.name, env.platform)) continue;
+      if (*fmt != PackageFormat::LinuxDeb && *fmt != PackageFormat::LinuxRpm &&
+          NameConflictsWithPlatform(asset.name, env.platform)) continue;
       if (!NameMatchesArch(asset.name, env.architecture)) continue;
     }
 
     int score = FormatPriorityForPlatform(*fmt, env.platform);
-    if (ContainsInsensitive(asset.name, ToString(env.architecture))) score += 10;
+    if (ContainsInsensitive(asset.name, ToString(env.architecture)) ||
+        (env.architecture == Architecture::X64 &&
+         (ContainsInsensitive(asset.name, "amd64") || ContainsInsensitive(asset.name, "x86_64"))) ||
+        (env.architecture == Architecture::Arm64 && ContainsInsensitive(asset.name, "aarch64"))) {
+      score += 10;
+    }
     if (ContainsInsensitive(asset.name, ToString(env.platform))) score += 5;
 
     if (score > best_score) {
@@ -546,7 +562,8 @@ UpdateResult<void> ValidateReleaseCandidate(
     return Fail<void>(UpdateErrorCode::ManifestInvalid, "Declared update package size exceeds max_package_bytes");
   }
 
-  if (policy.require_sha256) {
+  if (policy.require_sha256 || release.asset.format == PackageFormat::LinuxDeb ||
+      release.asset.format == PackageFormat::LinuxRpm) {
     if (!IsValidSha256Hex(release.asset.sha256_hex)) {
       return Fail<void>(UpdateErrorCode::ManifestInvalid, "Release asset is missing a valid 64-char SHA-256 digest");
     }

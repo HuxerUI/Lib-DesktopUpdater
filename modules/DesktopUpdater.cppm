@@ -19,6 +19,9 @@ export namespace huxerui::desktopupdater {
     using huxerui::desktopupdater::PackageFormat;
     using huxerui::desktopupdater::ToString;
     using huxerui::desktopupdater::InstallOrigin;
+    using huxerui::desktopupdater::LinuxInstallSource;
+    using huxerui::desktopupdater::GitHubAsset;
+    using huxerui::desktopupdater::InstallStatus;
     using huxerui::desktopupdater::UpdaterCapabilities;
     using huxerui::desktopupdater::JsonManifestSource;
     using huxerui::desktopupdater::GitHubReleasesSource;

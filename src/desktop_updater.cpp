@@ -1,4 +1,7 @@
 #include "updater_internal.h"
+#include "github.h"
+
+#include <charconv>
 
 #include <algorithm>
 #include <atomic>
@@ -87,6 +90,8 @@ std::string SafeFileExtension(PackageFormat fmt) {
   switch (fmt) {
     case PackageFormat::WindowsSetupExe: return ".exe";
     case PackageFormat::MacOsDmg: return ".dmg";
+    case PackageFormat::LinuxDeb: return ".deb";
+    case PackageFormat::LinuxRpm: return ".rpm";
     case PackageFormat::LinuxAppImage: return ".AppImage";
     case PackageFormat::MacOsAppZip: return ".zip";
     case PackageFormat::PortableZip: return ".zip";
@@ -120,22 +125,35 @@ std::optional<std::uint64_t> ParseContentLengthHeader(std::span<const HttpHeader
   return out;
 }
 
-std::optional<std::uint64_t> ParseContentRangeTotal(std::span<const HttpHeader> headers) {
-  const auto val = FindHeaderValue(headers, "Content-Range");
-  if (!val) return std::nullopt;
-  const std::size_t slash = val->rfind('/');
-  if (slash == std::string_view::npos || slash + 1 >= val->size()) return std::nullopt;
-  const std::string_view total_str = val->substr(slash + 1);
-  if (total_str == "*") return std::nullopt;
-  std::uint64_t total = 0;
-  for (char c : total_str) {
-    if (c < '0' || c > '9') return std::nullopt;
-    total = total * 10 + static_cast<std::uint64_t>(c - '0');
-  }
+bool StrongEtag(std::string_view tag) {
+  return tag.size() >= 2 && tag.size() <= 1024 && tag.front() == '"' && tag.back() == '"' &&
+         std::all_of(tag.begin() + 1, tag.end() - 1, [](unsigned char c) { return c > 32 && c < 127 && c != '"'; });
+}
+
+std::optional<std::uint64_t> ValidRange(std::span<const HttpHeader> headers, std::uint64_t offset,
+                                        std::string_view etag, std::optional<std::uint64_t> size) {
+  auto value = FindHeaderValue(headers, "Content-Range").value_or("");
+  if (!value.starts_with("bytes ") || FindHeaderValue(headers, "ETag") != etag) return std::nullopt;
+  value.remove_prefix(6);
+  auto number = [&](std::uint64_t& out, char delimiter) {
+    const auto* end = value.data() + value.size();
+    const auto [ptr, ec] = std::from_chars(value.data(), end, out);
+    if (ec != std::errc{}) return false;
+    if (!delimiter) return ptr == end;
+    if (ptr == end || *ptr != delimiter) return false;
+    value.remove_prefix(ptr - value.data() + 1);
+    return true;
+  };
+  std::uint64_t first, last, total;
+  if (!number(first, '-') || !number(last, '/') || !number(total, 0) || first != offset ||
+      total <= first || last != total - 1 || (size && total != *size)) return std::nullopt;
+  if (auto length = ParseContentLengthHeader(headers); length && *length != total - offset) return std::nullopt;
   return total;
 }
 
-UpdateResult<std::string> ComputeFileSha256Sync(const File& file, std::stop_token stop = {}) {
+} // namespace
+
+UpdateResult<std::string> ComputeFileSha256Sync(const File& file, std::stop_token stop) {
   auto opened = file.OpenRead();
   if (!opened.Succeeded()) {
     return UpdateResult<std::string>::Failure(UpdateError{
@@ -163,6 +181,19 @@ UpdateResult<std::string> ComputeFileSha256Sync(const File& file, std::stop_toke
     hasher.Update(std::span<const std::byte>(buf.data(), n.Value()));
   }
   return UpdateResult<std::string>::Success(hasher.FinalizeHex());
+}
+
+namespace {
+
+bool DisjointCache(const File& cache, const File& root) {
+  std::error_code ec;
+  const auto absolute = std::filesystem::absolute(cache.Path(), ec);
+  if (ec) return false;
+  const auto resolved = std::filesystem::weakly_canonical(absolute, ec);
+  if (ec) return false;
+  const auto relative = resolved.lexically_relative(root.Path());
+  const auto reverse = std::filesystem::path(root.Path()).lexically_relative(resolved);
+  return !relative.empty() && !reverse.empty() && *relative.begin() == ".." && *reverse.begin() == "..";
 }
 
 std::string PostUpdateStatusToString(PostUpdateStatus s) {
@@ -206,9 +237,8 @@ UpdateResult<void> ValidateConfig(const UpdaterConfig& config) {
     return ValidateUrlAgainstPolicy(json_src->manifest_url, config.verification);
   }
   if (const auto* gh_src = std::get_if<GitHubReleasesSource>(&config.source)) {
-    if (gh_src->owner.empty() || gh_src->repo.empty()) {
-      return Fail<void>(UpdateErrorCode::InvalidArgument, "GitHubReleasesSource requires non-empty owner and repo");
-    }
+    auto valid = ValidateGitHubSource(*gh_src);
+    if (!valid.Succeeded()) return valid;
     return ValidateUrlAgainstPolicy(gh_src->api_base_url, config.verification);
   }
   if (const auto* custom_src = std::get_if<CustomFeedSource>(&config.source)) {
@@ -255,10 +285,7 @@ PersistedUpdateState LoadPersistedState(const File& state_file) {
   return state;
 }
 
-bool SavePersistedState(const File& state_file, const PersistedUpdateState& state) {
-  if (auto parent = state_file.Parent()) {
-    parent->CreateDirectories();
-  }
+std::string SerializeState(const PersistedUpdateState& state) {
   JsonValue::Object obj;
   obj["status"] = JsonValue{.data = PostUpdateStatusToString(state.status)};
   if (state.from_version) {
@@ -274,7 +301,12 @@ bool SavePersistedState(const File& state_file, const PersistedUpdateState& stat
   if (!state.staged_path.empty()) {
     obj["staged_path"] = JsonValue{.data = state.staged_path};
   }
-  const std::string json = SerializeJson(JsonValue{.data = std::move(obj)});
+  return SerializeJson(JsonValue{.data = std::move(obj)});
+}
+
+bool SavePersistedState(const File& state_file, const PersistedUpdateState& state) {
+  if (auto parent = state_file.Parent()) parent->CreateDirectories();
+  const std::string json = SerializeState(state);
   const File tmp = state_file.Parent() ? state_file.Parent()->Child("last-update.json.tmp") : state_file;
   if (!tmp.WriteString(json)) return false;
   if (tmp == state_file) return true;
@@ -288,9 +320,10 @@ bool SavePersistedState(const File& state_file, const PersistedUpdateState& stat
 
 class UpdaterService final : public std::enable_shared_from_this<UpdaterService> {
 public:
-  UpdaterService() : capabilities_(PlatformProbeCapabilities()) {}
+  UpdaterService() : host_(PlatformProbeCapabilities()), capabilities_(host_) {}
 
   UpdaterCapabilities Capabilities() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
     return capabilities_;
   }
 
@@ -306,6 +339,25 @@ public:
     if (!valid.Succeeded()) return valid;
 
     std::lock_guard<std::mutex> lock(mutex_);
+    auto caps = host_;
+    if (caps.portable_root && config.staging_directory &&
+        !DisjointCache(*config.staging_directory, *caps.portable_root)) {
+      return Fail<void>(UpdateErrorCode::InvalidArgument, "Staging and portable installation directories must be disjoint");
+    }
+    if (config.preferred_format && caps.can_check) {
+      if (std::find(caps.supported_formats.begin(), caps.supported_formats.end(), *config.preferred_format) ==
+          caps.supported_formats.end()) {
+        return Fail<void>(UpdateErrorCode::Unsupported, "Preferred format is unavailable for this installation");
+      }
+      caps.supported_formats = {*config.preferred_format};
+      std::erase_if(caps.installable_formats, [&](auto format) { return format != *config.preferred_format; });
+      if (caps.can_install && caps.installable_formats.empty()) {
+        caps.can_install = caps.can_restart = false;
+        caps.unsupported_reason = "Preferred format supports verification only";
+      }
+    }
+    capabilities_ = std::move(caps);
+    last_staged_token_ = 0;
     config_ = std::move(config);
     phase_.store(UpdaterPhase::Idle, std::memory_order_relaxed);
     return UpdateResult<void>::Success();
@@ -315,12 +367,15 @@ public:
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (config_ && config_->staging_directory) {
+        if (host_.portable_root && !DisjointCache(*config_->staging_directory, *host_.portable_root)) return std::nullopt;
         return *config_->staging_directory;
       }
     }
     try {
       const auto app = UseApplication();
-      return app.Directories().cache_directory.Child("huxerui-updater");
+      const auto cache = app.Directories().cache_directory.Child("huxerui-updater");
+      if (host_.portable_root && !DisjointCache(cache, *host_.portable_root)) return std::nullopt;
+      return cache;
     } catch (...) {
       return std::nullopt;
     }
@@ -343,7 +398,7 @@ public:
       std::lock_guard<std::mutex> lock(mutex_);
       if (config_) cur = config_->current_version;
     }
-    if (cur && report.to_version && *cur == *report.to_version &&
+    if (!host_.portable_root && cur && report.to_version && *cur == *report.to_version &&
         report.status == PostUpdateStatus::None) {
       report.status = PostUpdateStatus::Succeeded;
     }
@@ -351,15 +406,19 @@ public:
   }
 
   Task<void> ConfirmUpdateHealthAsync() {
+    if (in_flight_.load(std::memory_order_acquire)) co_return;
     const auto root = ResolveStagingRoot();
     if (!root) co_return;
     const File state_file = DefaultStateFile(*root);
-    co_await workers_.Run([state_file](std::stop_token) {
+    co_await workers_.Run([state_file, portable = host_.portable_root.has_value()](std::stop_token) {
       PersistedUpdateState state = LoadPersistedState(state_file);
+      if (portable && state.status != PostUpdateStatus::Succeeded) return;
       PlatformCleanupBackup(state);
+      if (portable && !state.backup_path.empty() && File(state.backup_path).Exists()) return;
       if (!state.staged_path.empty()) {
         try {
-          File(state.staged_path).Delete();
+          const File staged(state.staged_path);
+          if (staged.Parent() == state_file.Parent()->Child("downloads")) staged.Delete();
         } catch (...) {
         }
       }
@@ -448,6 +507,10 @@ public:
     }
 
     auto validated = ValidateReleaseCandidate(rel, cfg->current_version, cfg->verification);
+    if (cfg->preferred_format && rel.asset.format != *cfg->preferred_format) {
+      phase_ = UpdaterPhase::Failed;
+      co_return Fail<CheckResult>(UpdateErrorCode::NoCompatibleAsset, "Release does not match preferred format");
+    }
     if (!validated.Succeeded()) {
       phase_.store(UpdaterPhase::Failed, std::memory_order_relaxed);
       co_return UpdateResult<CheckResult>::Failure(validated.Error());
@@ -462,7 +525,7 @@ public:
       ReleaseInfo release,
       std::function<void(DownloadProgress)> progress,
       DownloadOptions options) {
-    if (!capabilities_.can_download) {
+    if (!capabilities_.can_download || !capabilities_.can_verify) {
       co_return Fail<StagedUpdate>(
           UpdateErrorCode::Unsupported,
           capabilities_.unsupported_reason.empty()
@@ -489,6 +552,11 @@ public:
       ~Guard() { flag.store(false, std::memory_order_release); }
     } guard{in_flight_};
 
+    const auto& formats = capabilities_.supported_formats;
+    if (release.asset.platform != capabilities_.platform || release.asset.architecture != capabilities_.architecture ||
+        std::find(formats.begin(), formats.end(), release.asset.format) == formats.end()) {
+      co_return Fail<StagedUpdate>(UpdateErrorCode::NoCompatibleAsset, "Release does not match this installation");
+    }
     auto pre_valid = ValidateReleaseCandidate(release, cfg->current_version, cfg->verification);
     if (!pre_valid.Succeeded()) {
       phase_.store(UpdaterPhase::Failed, std::memory_order_relaxed);
@@ -502,12 +570,11 @@ public:
     }
     const File staging_root = *root_opt;
     const File downloads_dir = staging_root.Child("downloads");
-    if (!co_await downloads_dir.CreateDirectoriesAsync()) {
+    if (!co_await staging_root.CreateDirectoriesAsync() || !PlatformTightenDirectoryPermissions(staging_root) ||
+        !co_await downloads_dir.CreateDirectoriesAsync() || !PlatformTightenDirectoryPermissions(downloads_dir)) {
       phase_.store(UpdaterPhase::Failed, std::memory_order_relaxed);
       co_return Fail<StagedUpdate>(UpdateErrorCode::Io, "Failed to create updater staging directory");
     }
-    PlatformTightenDirectoryPermissions(staging_root);
-    PlatformTightenDirectoryPermissions(downloads_dir);
 
     // Check available disk space before starting download.
     const std::uint64_t required_space =
@@ -525,6 +592,17 @@ public:
     const File final_file = downloads_dir.Child(base_name);
     const File part_file = downloads_dir.Child(base_name + ".part");
     const File meta_file = downloads_dir.Child(base_name + ".meta");
+    for (const auto* file : {&final_file, &part_file, &meta_file}) {
+      std::error_code ec;
+      const auto utf8 = file->Path();
+      const auto path = std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
+      const auto status = std::filesystem::symlink_status(path, ec);
+      if (status.type() != std::filesystem::file_type::not_found &&
+          (!std::filesystem::is_regular_file(status) || std::filesystem::hard_link_count(path, ec) != 1 || ec)) {
+        phase_ = UpdaterPhase::Failed;
+        co_return Fail<StagedUpdate>(UpdateErrorCode::PermissionDenied, "Unsafe staging file");
+      }
+    }
 
     auto emit_progress = [&](DownloadProgress p) {
       if (progress) progress(p);
@@ -547,7 +625,10 @@ public:
       }
     }
 
+    const auto& github = release.asset.github_asset;
+    const auto expected_size = release.asset.size_bytes ? release.asset.size_bytes : github ? github->size : std::nullopt;
     if (!already_downloaded) {
+      const auto identity = ComputeSha256Hex(std::as_bytes(std::span{release.asset.url}));
       std::uint64_t resume_offset = 0;
       std::string resume_etag;
       if (options.allow_resume && part_file.IsFile() && meta_file.IsFile()) {
@@ -556,10 +637,10 @@ public:
         if (meta_text.Succeeded() && part_stat.Succeeded() && part_stat.Value().size > 0) {
           auto meta_json = ParseJson(meta_text.Value());
           if (meta_json.Succeeded() && meta_json.Value().IsObject()) {
-            const auto* saved_url = meta_json.Value().Find("url");
+            const auto* saved_url = meta_json.Value().Find("identity");
             const auto* saved_sha = meta_json.Value().Find("sha256");
             const auto* saved_etag = meta_json.Value().Find("etag");
-            if (saved_url && saved_url->AsString() == release.asset.url &&
+            if (saved_url && saved_url->AsString() == identity &&
                 saved_sha && saved_sha->AsString() == ToLowerAscii(release.asset.sha256_hex)) {
               resume_offset = part_stat.Value().size;
               if (saved_etag && saved_etag->AsString()) {
@@ -570,59 +651,72 @@ public:
         }
       }
 
-      std::vector<HttpHeader> req_headers;
-      if (resume_offset > 0) {
-        req_headers.push_back(HttpHeader{.name = "Range", .value = "bytes=" + std::to_string(resume_offset) + "-"});
-        if (!resume_etag.empty()) {
-          req_headers.push_back(HttpHeader{.name = "If-Range", .value = resume_etag});
-        }
-      }
+      if (!StrongEtag(resume_etag) || resume_offset >= cfg->verification.max_package_bytes ||
+          (expected_size && resume_offset >= *expected_size)) resume_offset = 0;
 
-      auto resp_res = co_await SendWithSafeRedirectsAsync(
-          release.asset.url, req_headers, *cfg, /*is_download=*/true);
-      if (!resp_res.Succeeded()) {
-        phase_.store(UpdaterPhase::Failed, std::memory_order_relaxed);
-        co_return UpdateResult<StagedUpdate>::Failure(resp_res.Error());
-      }
-      HttpResponse response = std::move(resp_res).Value();
-      const int status = response.StatusCode();
-      const bool resumed = (resume_offset > 0 && status == 206);
-      if (status != 200 && !resumed) {
-        phase_.store(UpdaterPhase::Failed, std::memory_order_relaxed);
-        co_return UpdateResult<StagedUpdate>::Failure(UpdateError{
-            .code = UpdateErrorCode::HttpStatus,
-            .message = "Asset download failed with HTTP status " + std::to_string(status),
-            .http_status = status,
-        });
-      }
-
-      std::optional<std::uint64_t> total_bytes = release.asset.size_bytes;
-      if (resumed) {
-        if (auto range_total = ParseContentRangeTotal(response.Headers())) {
-          total_bytes = *range_total;
+      std::optional<HttpResponse> received;
+      std::optional<std::uint64_t> total_bytes = expected_size;
+      bool resumed = false;
+      for (;;) {
+        std::vector<HttpHeader> headers{{"Accept-Encoding", "identity"}};
+        if (resume_offset) {
+          headers.push_back({"Range", "bytes=" + std::to_string(resume_offset) + "-"});
+          headers.push_back({"If-Range", resume_etag});
         }
-      } else {
-        resume_offset = 0;
-        if (auto cl = ParseContentLengthHeader(response.Headers())) {
-          total_bytes = *cl;
+        auto result = co_await SendWithSafeRedirectsAsync(
+            release.asset.url, std::move(headers), *cfg, true, github ? GitHubRequest::Asset : GitHubRequest::None,
+            github ? github->id : 0);
+        if (!result.Succeeded()) {
+          phase_ = UpdaterPhase::Failed;
+          co_return UpdateResult<StagedUpdate>::Failure(result.Error());
         }
+        auto& reply = result.Value();
+        const auto status = reply.StatusCode();
+        if (auto encoding = FindHeaderValue(reply.Headers(), "Content-Encoding");
+            encoding && !EqualsInsensitive(*encoding, "identity")) {
+          phase_ = UpdaterPhase::Failed;
+          co_return Fail<StagedUpdate>(UpdateErrorCode::DownloadInterrupted, "Unexpected encoded package response");
+        }
+        if (resume_offset && (status == 416 || status == 206)) {
+          const auto total = ValidRange(reply.Headers(), resume_offset, resume_etag, expected_size);
+          if (status == 416 || !total) {
+            resume_offset = 0;
+            meta_file.Delete();
+            part_file.Delete();
+            continue;
+          }
+          resumed = true;
+          total_bytes = total;
+        } else if (status == 200) {
+          resume_offset = 0;
+          if (auto length = ParseContentLengthHeader(reply.Headers())) {
+            if (expected_size && length != expected_size) {
+              phase_ = UpdaterPhase::Failed;
+              co_return Fail<StagedUpdate>(UpdateErrorCode::DownloadInterrupted, "Unexpected package size");
+            }
+            total_bytes = length;
+          }
+        } else {
+          phase_ = UpdaterPhase::Failed;
+          co_return UpdateResult<StagedUpdate>::Failure(UpdateError{
+              .code = status == 206 ? UpdateErrorCode::DownloadInterrupted : UpdateErrorCode::HttpStatus,
+              .message = "Unexpected package HTTP status " + std::to_string(status), .http_status = status});
+        }
+        received.emplace(std::move(reply));
+        break;
       }
-
+      auto& response = *received;
       if (total_bytes && *total_bytes > cfg->verification.max_package_bytes) {
         phase_.store(UpdaterPhase::Failed, std::memory_order_relaxed);
         co_return Fail<StagedUpdate>(UpdateErrorCode::ManifestInvalid,
                                      "Server response size exceeds VerificationPolicy::max_package_bytes");
       }
 
-      // Persist resume metadata.
-      JsonValue::Object meta_obj;
-      meta_obj["url"] = JsonValue{.data = release.asset.url};
-      meta_obj["sha256"] = JsonValue{.data = ToLowerAscii(release.asset.sha256_hex)};
-      if (const auto etag = FindHeaderValue(response.Headers(), "ETag")) {
-        meta_obj["etag"] = JsonValue{.data = std::string(*etag)};
+      // Invalidate stale validators before truncation, including on cancellation.
+      if (!resumed && meta_file.Exists() && !meta_file.Delete()) {
+        phase_ = UpdaterPhase::Failed;
+        co_return Fail<StagedUpdate>(UpdateErrorCode::Io, "Cannot invalidate cached download validators");
       }
-      co_await meta_file.WriteStringAsync(SerializeJson(JsonValue{.data = std::move(meta_obj)}));
-
       auto writer_res = co_await part_file.OpenWriteAsync(
           resumed ? FileWriteMode::Append : FileWriteMode::Truncate);
       if (!writer_res.Succeeded()) {
@@ -634,6 +728,17 @@ public:
         });
       }
       AsyncOutputStream writer = std::move(writer_res).Value();
+
+      const auto etag = FindHeaderValue(response.Headers(), "ETag").value_or("");
+      const auto* gh = std::get_if<GitHubReleasesSource>(&cfg->source);
+      if (options.allow_resume && StrongEtag(etag) &&
+          !(gh && gh->bearer_token && !gh->bearer_token->empty() && etag.find(*gh->bearer_token) != std::string_view::npos)) {
+        JsonValue::Object meta;
+        meta["identity"].data = identity;
+        meta["sha256"].data = ToLowerAscii(release.asset.sha256_hex);
+        meta["etag"].data = std::string(etag);
+        co_await meta_file.WriteStringAsync(SerializeJson(JsonValue{.data = std::move(meta)}));
+      }
 
       std::uint64_t downloaded = resume_offset;
       std::uint64_t session_bytes = 0;
@@ -651,16 +756,9 @@ public:
       while (true) {
         auto chunk = co_await response.Body().ReadAsync(kDownloadChunkSize);
         if (!chunk.Succeeded()) {
-          std::string message = "Download stream failed: " + chunk.Error().message;
-          if (auto closed = co_await writer.CloseAsync(); !closed.Succeeded()) {
-            message += "; close also failed: " + closed.Error().message;
-          }
-          phase_.store(UpdaterPhase::Failed, std::memory_order_relaxed);
-          co_return UpdateResult<StagedUpdate>::Failure(UpdateError{
-              .code = UpdateErrorCode::Network,
-              .message = std::move(message),
-              .io_error = chunk.Error(),
-          });
+          co_await writer.CloseAsync();
+          phase_ = UpdaterPhase::Failed;
+          co_return Fail<StagedUpdate>(UpdateErrorCode::DownloadInterrupted, "Package download interrupted");
         }
         if (chunk.Value().empty()) break;
 
@@ -717,6 +815,10 @@ public:
         });
       }
 
+      if (total_bytes && downloaded != *total_bytes) {
+        phase_ = UpdaterPhase::Failed;
+        co_return Fail<StagedUpdate>(UpdateErrorCode::DownloadInterrupted, "Incomplete package response");
+      }
       if (!part_file.MoveTo(final_file, /*overwrite=*/true)) {
         phase_.store(UpdaterPhase::Failed, std::memory_order_relaxed);
         co_return Fail<StagedUpdate>(UpdateErrorCode::Io, "Failed to finalize staged update file");
@@ -728,6 +830,12 @@ public:
     phase_.store(UpdaterPhase::Verifying, std::memory_order_relaxed);
     const auto final_stat = co_await final_file.StatAsync();
     const std::uint64_t actual_size = final_stat.Succeeded() ? final_stat.Value().size : 0;
+    if (!final_stat.Succeeded() || (expected_size && actual_size != *expected_size) ||
+        actual_size > cfg->verification.max_package_bytes) {
+      final_file.Delete();
+      phase_ = UpdaterPhase::Failed;
+      co_return Fail<StagedUpdate>(UpdateErrorCode::PackageInvalid, "Staged package size is invalid");
+    }
     emit_progress(DownloadProgress{
         .stage = DownloadStage::VerifyingHash,
         .downloaded_bytes = actual_size,
@@ -795,6 +903,8 @@ public:
       last_staged_token_ = token;
       last_staged_path_ = final_file.Path();
       last_staged_sha256_ = staged.verified_sha256_hex;
+      last_staged_size_ = actual_size;
+      last_release_ = staged.release;
     }
 
     phase_.store(UpdaterPhase::ReadyToInstall, std::memory_order_relaxed);
@@ -807,9 +917,11 @@ public:
   }
 
   Task<UpdateResult<void>> InstallAndRestartAsync(StagedUpdate staged, InstallOptions options) {
-    if (!capabilities_.can_install) {
+    const auto& formats = capabilities_.installable_formats;
+    if (!capabilities_.can_install || std::find(formats.begin(), formats.end(), staged.release.asset.format) ==
+                                         formats.end()) {
       co_return Fail<void>(
-          UpdateErrorCode::Unsupported,
+          capabilities_.install_error.value_or(UpdateErrorCode::Unsupported),
           capabilities_.unsupported_reason.empty()
               ? "Self-update installation is not supported in this runtime environment"
               : capabilities_.unsupported_reason);
@@ -830,6 +942,7 @@ public:
       co_return Fail<void>(UpdateErrorCode::InvalidState, "DesktopUpdater is not configured");
     }
     if (staged.staging_token == 0 || staged.staging_token != valid_token ||
+        staged.release != last_release_ || staged.release.version.ToString() != last_release_.version.ToString() ||
         staged.staged_file.Path() != valid_path || !staged.staged_file.IsFile()) {
       co_return Fail<void>(UpdateErrorCode::InvalidState,
                            "StagedUpdate is invalid, expired, or its staged file is missing");
@@ -866,19 +979,32 @@ public:
       co_return sig_ok;
     }
 
-    // Run application before_quit hook on the application thread BEFORE launching installer/swapper.
-    if (options.before_quit) {
-      const bool proceed = co_await options.before_quit();
-      if (!proceed) {
-        phase_.store(UpdaterPhase::ReadyToInstall, std::memory_order_relaxed);
-        co_return Fail<void>(UpdateErrorCode::InvalidState, "Update handoff canceled by before_quit hook");
-      }
+    if (capabilities_.portable_root && (options.portable_startup_timeout.count() < 0 ||
+        options.portable_startup_timeout > std::chrono::hours(1))) {
+      phase_ = UpdaterPhase::ReadyToInstall;
+      co_return Fail<void>(UpdateErrorCode::InvalidArgument, "Portable startup timeout must be between 0 and 3600 seconds");
+    }
+    auto finish = [&](UpdateResult<InstallStatus> status) {
+      if (options.after_install) options.after_install(status);
+      return status.Succeeded() ? UpdateResult<void>::Success() : UpdateResult<void>::Failure(status.Error());
+    };
+    bool proceed = true;
+    try {
+      if (options.before_install) proceed = co_await options.before_install();
+      if (proceed && options.before_quit) proceed = co_await options.before_quit();
+    } catch (...) {
+      phase_ = UpdaterPhase::Failed;
+      co_return finish(Fail<InstallStatus>(UpdateErrorCode::InstallFailed, "Installation preparation failed"));
+    }
+    if (!proceed) {
+      phase_ = UpdaterPhase::ReadyToInstall;
+      co_return finish(Fail<InstallStatus>(UpdateErrorCode::Cancelled, "Installation cancelled by application"));
     }
 
     const auto root_opt = ResolveStagingRoot();
     if (!root_opt) {
       phase_.store(UpdaterPhase::Failed, std::memory_order_relaxed);
-      co_return Fail<void>(UpdateErrorCode::Io, "Unable to resolve updater staging root");
+      co_return finish(Fail<InstallStatus>(UpdateErrorCode::Io, "Unable to resolve updater staging root"));
     }
     const File state_file = DefaultStateFile(*root_opt);
 
@@ -889,7 +1015,13 @@ public:
         .diagnostic = "Update handoff initiated",
         .staged_path = staged.staged_file.Path(),
     };
-    SavePersistedState(state_file, pending);
+    const bool portable = capabilities_.portable_root.has_value();
+    const auto previous = portable ? LoadPersistedState(state_file) : PersistedUpdateState{};
+    if (previous.status == PostUpdateStatus::Succeeded && !previous.backup_path.empty()) {
+      phase_ = UpdaterPhase::ReadyToInstall;
+      co_return finish(Fail<InstallStatus>(UpdateErrorCode::Busy, "Confirm the previous portable update first"));
+    }
+    if (!portable) SavePersistedState(state_file, pending);
 
     PlatformHandoffRequest req{
         .staged_file = staged.staged_file,
@@ -897,20 +1029,48 @@ public:
         .current_version = cfg->current_version,
         .staging_root = *root_opt,
         .state_file = state_file,
-        .options = options,
+        .options = {.relaunch_after_install = options.relaunch_after_install,
+                    .quit_application = options.quit_application, .windows_ui_mode = options.windows_ui_mode,
+                    .portable_startup_timeout = options.portable_startup_timeout},
+        .verified_sha256 = valid_sha,
+        .verified_size = last_staged_size_,
+        .max_package_bytes = cfg->verification.max_package_bytes,
+        .portable_root = capabilities_.portable_root,
+        .portable_id = capabilities_.portable_id,
     };
 
-    auto launched = co_await workers_.Run([req](std::stop_token) {
-      return PlatformLaunchHandoff(req);
-    });
+    auto job = [req](std::stop_token) mutable {
+      bool scheduled = false;
+      req.restart_scheduled = &scheduled;
+      auto result = PlatformLaunchHandoff(req);
+      return std::make_pair(std::move(result), scheduled);
+    };
+    auto [launched, scheduled] = co_await workers_.Run(std::move(job));
     if (!launched.Succeeded()) {
       pending.status = PostUpdateStatus::Failed;
       pending.diagnostic = launched.Error().message;
-      SavePersistedState(state_file, pending);
+      if (!portable) SavePersistedState(state_file, pending);
       phase_.store(UpdaterPhase::Failed, std::memory_order_relaxed);
-      co_return launched;
+      co_return finish(UpdateResult<InstallStatus>::Failure(launched.Error()));
     }
 
+    if (portable) {
+      last_staged_token_ = 0;
+      SavePersistedState(state_file, pending);
+    }
+    InstallStatus status = InstallStatus::HandoffStarted;
+    if (staged.release.asset.format == PackageFormat::LinuxDeb ||
+        staged.release.asset.format == PackageFormat::LinuxRpm) {
+      pending.status = PostUpdateStatus::Succeeded;
+      pending.diagnostic = scheduled ? "System package installed, restart scheduled" :
+                                       "System package installed, manual restart required";
+      SavePersistedState(state_file, pending);
+      last_staged_token_ = 0;
+      staged.staged_file.Delete();
+      status = scheduled ? InstallStatus::Installed : InstallStatus::RestartRequired;
+      phase_ = scheduled ? UpdaterPhase::Installed : UpdaterPhase::RestartRequired;
+    }
+    if (options.after_install) options.after_install(UpdateResult<InstallStatus>::Success(status));
     if (options.quit_application) {
       try {
         UseApplication().Quit();
@@ -926,9 +1086,21 @@ private:
       std::string url,
       std::vector<HttpHeader> headers,
       const UpdaterConfig& cfg,
-      bool is_download) {
-    std::string current_url = std::move(url);
-    std::vector<HttpHeader> current_headers = std::move(headers);
+      bool is_download, GitHubRequest kind = GitHubRequest::None, std::uint64_t id = 0) {
+    const auto* gh = std::get_if<GitHubReleasesSource>(&cfg.source);
+    if (kind != GitHubRequest::None) {
+      if (!gh || (kind == GitHubRequest::Asset && id && url != AssetUrl(*gh, id))) {
+        co_return Fail<HttpResponse>(UpdateErrorCode::InvalidArgument, "Invalid GitHub asset endpoint");
+      }
+      if (kind != GitHubRequest::Asset || id) {
+        auto api_headers = GitHubHeaders(*gh, kind);
+        headers.insert(headers.end(), api_headers.begin(), api_headers.end());
+      }
+    }
+    std::string current_url = url;
+    auto current_headers = headers;
+    bool renewed = false;
+    bool redirected = false;
 
     for (int hop = 0; hop <= kMaxRedirects; ++hop) {
       auto url_ok = ValidateUrlAgainstPolicy(current_url, cfg.verification);
@@ -951,12 +1123,19 @@ private:
         req.max_response_bytes = cfg.verification.max_manifest_bytes;
       }
 
-      auto sent = co_await http_.SendAsync(std::move(req));
+      std::optional<Task<HttpResult<HttpResponse>>> operation;
+      try {
+        operation.emplace(http_.SendAsync(std::move(req)));
+      } catch (const std::invalid_argument&) {
+        co_return Fail<HttpResponse>(UpdateErrorCode::InvalidArgument, "Invalid HTTP request");
+      }
+      auto sent = co_await std::move(*operation);
       if (!sent.Succeeded()) {
         const auto& err = sent.Error();
         UpdateErrorCode code = UpdateErrorCode::Network;
         if (err.code == HttpErrorCode::Timeout) code = UpdateErrorCode::Timeout;
         else if (err.code == HttpErrorCode::Unsupported) code = UpdateErrorCode::Unsupported;
+        if (gh) co_return Fail<HttpResponse>(code, "GitHub transport request failed");
         co_return UpdateResult<HttpResponse>::Failure(UpdateError{
             .code = code,
             .message = "HTTP request failed: " + err.message,
@@ -986,15 +1165,36 @@ private:
                                        "Rejected insecure HTTPS-to-HTTP redirect downgrade");
         }
         // Strip Authorization / Cookie credentials when crossing origins.
-        if (!SameOrigin(*old_uri, *new_uri)) {
+        redirected = true;
+        if (!SameOrigin(*old_uri, *new_uri) || kind == GitHubRequest::Asset) {
           std::erase_if(current_headers, [](const HttpHeader& h) {
-            return EqualsInsensitive(h.name, "Authorization") || EqualsInsensitive(h.name, "Cookie");
+            return EqualsInsensitive(h.name, "Authorization") || EqualsInsensitive(h.name, "Cookie") ||
+                   EqualsInsensitive(h.name, "Proxy-Authorization") || EqualsInsensitive(h.name, "Cookie2");
           });
         }
         current_url = *next_url;
         continue;
       }
 
+      if (kind != GitHubRequest::None && status >= 400 && !(is_download && status == 416)) {
+        const bool limited = FindHeaderValue(resp.Headers(), "X-RateLimit-Remaining") == "0" ||
+                             FindHeaderValue(resp.Headers(), "Retry-After").has_value();
+        if (kind == GitHubRequest::Asset && id && redirected && !limited &&
+            (status == 401 || status == 403 || status == 410 || status == 618)) {
+          if (renewed) {
+            co_return UpdateResult<HttpResponse>::Failure(UpdateError{
+                .code = UpdateErrorCode::DownloadUrlExpired, .message = "Redirected GitHub download URL expired",
+                .http_status = status});
+          }
+          current_url = url;
+          current_headers = headers;
+          renewed = true;
+          redirected = false;
+          continue;
+        }
+        co_return UpdateResult<HttpResponse>::Failure(
+            GitHubFailure(kind, gh->bearer_token && !gh->bearer_token->empty(), status, limited));
+      }
       co_return UpdateResult<HttpResponse>::Success(std::move(resp));
     }
 
@@ -1004,8 +1204,8 @@ private:
   Task<UpdateResult<Bytes>> FetchSmallBytesAsync(
       std::string url,
       std::vector<HttpHeader> headers,
-      const UpdaterConfig& cfg) {
-    auto resp_res = co_await SendWithSafeRedirectsAsync(std::move(url), std::move(headers), cfg, false);
+      const UpdaterConfig& cfg, GitHubRequest kind = GitHubRequest::None, std::uint64_t id = 0) {
+    auto resp_res = co_await SendWithSafeRedirectsAsync(std::move(url), std::move(headers), cfg, false, kind, id);
     if (!resp_res.Succeeded()) {
       co_return UpdateResult<Bytes>::Failure(resp_res.Error());
     }
@@ -1019,6 +1219,7 @@ private:
     }
     auto body = co_await resp.ReadBytesAsync();
     if (!body.Succeeded()) {
+      if (kind != GitHubRequest::None) co_return Fail<Bytes>(UpdateErrorCode::DownloadInterrupted, "Asset read failed");
       co_return UpdateResult<Bytes>::Failure(UpdateError{
           .code = UpdateErrorCode::Network,
           .message = "Failed to read update feed response body: " + body.Error().message,
@@ -1040,135 +1241,129 @@ private:
     co_return ParseCanonicalManifest(text, capabilities_, cfg.channel, cfg.allow_prerelease);
   }
 
-  Task<UpdateResult<std::optional<ReleaseInfo>>> FetchGitHubReleaseAsync(
-      const GitHubReleasesSource& gh,
-      const UpdaterConfig& cfg) {
-    std::string base = gh.api_base_url;
-    while (!base.empty() && base.back() == '/') base.pop_back();
-    const std::string api_url =
-        base + "/repos/" + gh.owner + "/" + gh.repo +
-        (cfg.allow_prerelease ? "/releases?per_page=15" : "/releases/latest");
-
-    std::vector<HttpHeader> headers{
-        HttpHeader{.name = "Accept", .value = "application/vnd.github+json"},
-        HttpHeader{.name = "X-GitHub-Api-Version", .value = "2022-11-28"},
-        HttpHeader{.name = "User-Agent", .value = "HuxerUI-DesktopUpdater/0.1"},
-    };
-    if (gh.bearer_token && !gh.bearer_token->empty()) {
-      headers.push_back(HttpHeader{.name = "Authorization", .value = "Bearer " + *gh.bearer_token});
+  Task<UpdateResult<Bytes>> FetchGitHubAssetAsync(
+      const GitHubReleaseCandidate::AssetEntry& entry, const GitHubReleasesSource& gh, const UpdaterConfig& cfg) {
+    ReleaseAsset asset;
+    auto bound = BindGitHubAsset(asset, entry, gh, false);
+    if (!bound.Succeeded()) co_return UpdateResult<Bytes>::Failure(bound.Error());
+    auto result = co_await FetchSmallBytesAsync(asset.url, {}, cfg, GitHubRequest::Asset, entry.id);
+    if (!result.Succeeded()) co_return result;
+    if (entry.size && *entry.size != result.Value().size()) {
+      co_return Fail<Bytes>(UpdateErrorCode::DownloadInterrupted, "Incomplete GitHub asset");
     }
-
-    auto body = co_await FetchSmallBytesAsync(api_url, headers, cfg);
-    if (!body.Succeeded()) {
-      if (body.Error().code == UpdateErrorCode::HttpStatus && body.Error().http_status == 404) {
-        co_return UpdateResult<std::optional<ReleaseInfo>>::Success(std::nullopt);
-      }
-      co_return UpdateResult<std::optional<ReleaseInfo>>::Failure(body.Error());
+    if (!asset.sha256_hex.empty() && ComputeSha256Hex(result.Value()) != asset.sha256_hex) {
+      co_return Fail<Bytes>(UpdateErrorCode::HashMismatch, "GitHub sidecar digest mismatch");
     }
-
-    const std::string_view text(reinterpret_cast<const char*>(body.Value().data()), body.Value().size());
-    auto gh_candidate = ParseGitHubReleasesResponse(text, cfg.allow_prerelease);
-    if (!gh_candidate.Succeeded()) {
-      co_return UpdateResult<std::optional<ReleaseInfo>>::Failure(gh_candidate.Error());
-    }
-    if (!gh_candidate.Value().has_value()) {
-      co_return UpdateResult<std::optional<ReleaseInfo>>::Success(std::nullopt);
-    }
-    const GitHubReleaseCandidate& rel = *gh_candidate.Value();
-
-    // Priority path: canonical HuxerUI manifest asset uploaded to the GitHub Release.
-    if (gh.manifest_asset_name && !gh.manifest_asset_name->empty()) {
-      for (const auto& asset : rel.assets) {
-        if (asset.name == *gh.manifest_asset_name) {
-          std::vector<HttpHeader> dl_headers{
-              HttpHeader{.name = "User-Agent", .value = "HuxerUI-DesktopUpdater/0.1"},
-          };
-          if (gh.bearer_token && !gh.bearer_token->empty()) {
-            dl_headers.push_back(HttpHeader{.name = "Authorization", .value = "Bearer " + *gh.bearer_token});
-          }
-          co_return co_await FetchJsonManifestAsync(asset.download_url, std::move(dl_headers), cfg);
-        }
-      }
-    }
-
-    // Fallback path: match platform asset directly + optional SHA256SUMS / <asset>.sig sidecars.
-    const auto matched = MatchGitHubReleaseAsset(rel, capabilities_, gh);
-    if (!matched) {
-      co_return Fail<std::optional<ReleaseInfo>>(
-          UpdateErrorCode::NoCompatibleAsset,
-          "No compatible asset found in GitHub release " + rel.tag_name);
-    }
-
-    const auto& [asset_entry, format] = *matched;
-    ReleaseInfo info;
-    info.version = rel.version;
-    info.channel = rel.prerelease ? "prerelease" : cfg.channel;
-    info.published_at = rel.published_at;
-    info.release_notes = rel.release_notes;
-    info.release_notes_url = rel.html_url;
-    info.asset.platform = capabilities_.platform;
-    info.asset.architecture = capabilities_.architecture;
-    info.asset.format = format;
-    info.asset.url = asset_entry.download_url;
-    info.asset.size_bytes = asset_entry.size;
-
-    // Fetch sidecar SHA256SUMS or <asset>.sha256 if present.
-    auto find_asset_url = [&](std::string_view name) -> std::optional<std::string> {
-      for (const auto& a : rel.assets) {
-        if (a.name == name) return a.download_url;
-      }
-      return std::nullopt;
-    };
-
-    std::vector<HttpHeader> sidecar_headers{
-        HttpHeader{.name = "User-Agent", .value = "HuxerUI-DesktopUpdater/0.1"},
-    };
-    if (gh.bearer_token && !gh.bearer_token->empty()) {
-      sidecar_headers.push_back(HttpHeader{.name = "Authorization", .value = "Bearer " + *gh.bearer_token});
-    }
-
-    if (gh.checksums_asset_name && !gh.checksums_asset_name->empty()) {
-      if (auto sum_url = find_asset_url(*gh.checksums_asset_name)) {
-        auto sum_bytes = co_await FetchSmallBytesAsync(*sum_url, sidecar_headers, cfg);
-        if (sum_bytes.Succeeded()) {
-          const std::string_view sum_text(
-              reinterpret_cast<const char*>(sum_bytes.Value().data()), sum_bytes.Value().size());
-          if (auto sha = LookupSha256InChecksumsFile(sum_text, asset_entry.name)) {
-            info.asset.sha256_hex = std::move(*sha);
-          }
-        }
-      }
-    }
-    if (info.asset.sha256_hex.empty()) {
-      if (auto per_sha = find_asset_url(asset_entry.name + ".sha256")) {
-        auto sha_bytes = co_await FetchSmallBytesAsync(*per_sha, sidecar_headers, cfg);
-        if (sha_bytes.Succeeded()) {
-          const std::string_view sha_text(
-              reinterpret_cast<const char*>(sha_bytes.Value().data()), sha_bytes.Value().size());
-          if (auto sha = LookupSha256InChecksumsFile(sha_text, asset_entry.name)) {
-            info.asset.sha256_hex = std::move(*sha);
-          } else if (sha_text.size() >= 64 && HexToBytes(sha_text.substr(0, 64))) {
-            info.asset.sha256_hex = ToLowerAscii(sha_text.substr(0, 64));
-          }
-        }
-      }
-    }
-
-    // Look for per-asset detached Ed25519 signature (<asset>.sig).
-    if (auto sig_url = find_asset_url(asset_entry.name + ".sig")) {
-      auto sig_bytes = co_await FetchSmallBytesAsync(*sig_url, sidecar_headers, cfg);
-      if (sig_bytes.Succeeded()) {
-        std::string sig_str(reinterpret_cast<const char*>(sig_bytes.Value().data()), sig_bytes.Value().size());
-        while (!sig_str.empty() && (sig_str.back() == '\r' || sig_str.back() == '\n' || sig_str.back() == ' ')) {
-          sig_str.pop_back();
-        }
-        info.asset.ed25519_sig = std::move(sig_str);
-      }
-    }
-
-    co_return UpdateResult<std::optional<ReleaseInfo>>::Success(std::move(info));
+    co_return result;
   }
 
+  Task<UpdateResult<std::optional<ReleaseInfo>>> FetchGitHubReleaseAsync(
+      const GitHubReleasesSource& gh, const UpdaterConfig& cfg) {
+    using Result = UpdateResult<std::optional<ReleaseInfo>>;
+    const auto repo = RepositoryUrl(gh);
+    const auto url = repo + (cfg.allow_prerelease ? "/releases?per_page=15" : "/releases/latest");
+    auto body = co_await FetchSmallBytesAsync(url, {}, cfg, GitHubRequest::Release);
+    if (!body.Succeeded()) {
+      if (body.Error().code == UpdateErrorCode::ReleaseUnavailable) {
+        // GitHub uses the same 404 for a hidden repository and a missing release.
+        auto probe = co_await FetchSmallBytesAsync(repo, {}, cfg, GitHubRequest::Repository);
+        if (!probe.Succeeded()) co_return Result::Failure(probe.Error());
+      }
+      co_return Result::Failure(body.Error());
+    }
+    auto text = [](const Bytes& bytes) {
+      return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    auto candidate = ParseGitHubReleasesResponse(text(body.Value()), cfg.allow_prerelease);
+    if (!candidate.Succeeded()) co_return Result::Failure(candidate.Error());
+    if (!candidate.Value()) co_return Result::Success(std::nullopt);
+    const auto& rel = *candidate.Value();
+    using Entry = GitHubReleaseCandidate::AssetEntry;
+    auto find = [&](std::string_view name) -> const Entry* {
+      for (const auto& item : rel.assets) {
+        if (item.name == name) return &item;
+      }
+      return nullptr;
+    };
+
+    ReleaseInfo info;
+    const Entry* package = nullptr;
+    const auto* manifest = gh.manifest_asset_name ? find(*gh.manifest_asset_name) : nullptr;
+    if (manifest) {
+      auto bytes = co_await FetchGitHubAssetAsync(*manifest, gh, cfg);
+      if (!bytes.Succeeded()) co_return Result::Failure(bytes.Error());
+      auto parsed = ParseCanonicalManifest(text(bytes.Value()), capabilities_, cfg.channel, cfg.allow_prerelease);
+      if (!parsed.Succeeded() || !parsed.Value()) co_return parsed;
+      info = std::move(*parsed.Value());
+      for (const auto& item : rel.assets) {
+        if ((!item.download_url.empty() && info.asset.url == item.download_url) ||
+            (item.id && (info.asset.url == AssetUrl(gh, item.id) || info.asset.url == item.api_url))) {
+          package = &item;
+          break;
+        }
+      }
+      // External manifests may reference an independent host. Never attach GitHub credentials there.
+      if (!package) co_return Result::Success(std::move(info));
+    } else {
+      auto matched = MatchGitHubReleaseAsset(rel, capabilities_, gh);
+      if (!matched) {
+        co_return Fail<std::optional<ReleaseInfo>>(UpdateErrorCode::NoCompatibleAsset,
+                                                  "No compatible asset found in GitHub release");
+      }
+      package = find(matched->first.name);
+      info.version = rel.version;
+      info.channel = rel.prerelease ? "prerelease" : cfg.channel;
+      info.published_at = rel.published_at;
+      info.release_notes = rel.release_notes;
+      info.release_notes_url = rel.html_url;
+      info.asset.platform = capabilities_.platform;
+      info.asset.architecture = capabilities_.architecture;
+      info.asset.format = matched->second;
+    }
+
+    auto& asset = info.asset;
+    auto bound = BindGitHubAsset(asset, *package, gh, manifest != nullptr);
+    if (!bound.Succeeded()) co_return Result::Failure(bound.Error());
+    if (manifest && !asset.sha256_hex.empty() && asset.ed25519_sig) co_return Result::Success(std::move(info));
+
+    const Entry* sums = nullptr;
+    if (gh.checksums_asset_name && !gh.checksums_asset_name->empty()) {
+      sums = find(*gh.checksums_asset_name);
+      if (!sums && *gh.checksums_asset_name == "SHA256SUMS") sums = find("SHA256SUMS.txt");
+    }
+    for (const auto* sidecar : {sums, find(package->name + ".sha256")}) {
+      if (!sidecar) continue;
+      auto bytes = co_await FetchGitHubAssetAsync(*sidecar, gh, cfg);
+      if (!bytes.Succeeded()) co_return Result::Failure(bytes.Error());
+      auto value = text(bytes.Value());
+      auto digest = LookupSha256InChecksumsFile(value, package->name);
+      if (!digest && sidecar != sums) {
+        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.remove_suffix(1);
+        if (value.size() == 64 && HexToBytes(value)) digest = ToLowerAscii(value);
+        else co_return Fail<std::optional<ReleaseInfo>>(UpdateErrorCode::ManifestInvalid, "Invalid SHA-256 sidecar");
+      }
+      if (digest) {
+        if (!asset.sha256_hex.empty() && *digest != asset.sha256_hex) {
+          co_return Fail<std::optional<ReleaseInfo>>(UpdateErrorCode::HashMismatch, "Asset checksums disagree");
+        }
+        asset.sha256_hex = *digest;
+      }
+    }
+    if (!asset.ed25519_sig) {
+      const auto* sig = find(package->name + ".sig");
+      if (!sig && gh.checksums_signature_asset_name) sig = find(*gh.checksums_signature_asset_name);
+      if (sig) {
+        auto bytes = co_await FetchGitHubAssetAsync(*sig, gh, cfg);
+        if (!bytes.Succeeded()) co_return Result::Failure(bytes.Error());
+        auto value = text(bytes.Value());
+        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.remove_suffix(1);
+        asset.ed25519_sig = std::string(value);
+      }
+    }
+    co_return Result::Success(std::move(info));
+  }
+
+  const UpdaterCapabilities host_;
   UpdaterCapabilities capabilities_;
   HttpClient http_;
   WorkerSequence workers_;
@@ -1178,6 +1373,8 @@ private:
   std::uint64_t last_staged_token_ = 0;
   std::string last_staged_path_;
   std::string last_staged_sha256_;
+  std::uint64_t last_staged_size_ = 0;
+  ReleaseInfo last_release_;
 
   std::atomic<bool> in_flight_{false};
   std::atomic<UpdaterPhase> phase_{UpdaterPhase::Idle};

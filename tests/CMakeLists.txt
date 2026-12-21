@@ -33,6 +33,8 @@ elseif (APPLE AND NOT IOS)
     desktopupdater_add_test(desktopupdater_macos_tests desktopupdater_macos macos_platform_test.cpp)
 elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
     desktopupdater_add_test(desktopupdater_linux_tests desktopupdater_linux linux_platform_test.cpp)
+    desktopupdater_add_test(desktopupdater_native_tests desktopupdater_native native_package_test.cpp)
+    target_include_directories(desktopupdater_native_tests PRIVATE "${PROJECT_SOURCE_DIR}/platform/linux/src")
 endif ()
 
 # Always compile and run the non-desktop unsupported backend contract on host CI.
@@ -58,3 +60,41 @@ if (WIN32)
     )
 endif ()
 add_test(NAME desktopupdater_unsupported COMMAND desktopupdater_unsupported_tests)
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+    find_package(Python3 COMPONENTS Interpreter)
+    find_program(DESKTOPUPDATER_OPENSSL openssl)
+    if (Python3_Interpreter_FOUND AND DESKTOPUPDATER_OPENSSL)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(TEST_GIO REQUIRED IMPORTED_TARGET gio-2.0)
+        add_executable(desktopupdater_github_tests github_integration.cpp)
+        target_link_libraries(desktopupdater_github_tests PRIVATE HuxerUI::DesktopUpdater
+                ${DESKTOPUPDATER_TEST_FRAMEWORK} PkgConfig::TEST_GIO)
+        add_test(NAME desktopupdater_github COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/github_server.py" $<TARGET_FILE:desktopupdater_github_tests>)
+        add_executable(desktopupdater_lifecycle_tests install_lifecycle.cpp)
+        target_include_directories(desktopupdater_lifecycle_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
+        target_link_libraries(desktopupdater_lifecycle_tests PRIVATE HuxerUI::DesktopUpdater
+                ${DESKTOPUPDATER_TEST_FRAMEWORK} PkgConfig::TEST_GIO)
+        add_test(NAME desktopupdater_lifecycle COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/github_server.py" $<TARGET_FILE:desktopupdater_lifecycle_tests> --native)
+        add_executable(desktopupdater_portable_lifecycle_tests portable_lifecycle.cpp)
+        target_link_libraries(desktopupdater_portable_lifecycle_tests PRIVATE HuxerUI::DesktopUpdater
+                ${DESKTOPUPDATER_TEST_FRAMEWORK} PkgConfig::TEST_GIO)
+        add_test(NAME desktopupdater_portable_lifecycle COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/github_server.py" $<TARGET_FILE:desktopupdater_portable_lifecycle_tests> --portable)
+        set_tests_properties(desktopupdater_github desktopupdater_lifecycle PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 75)
+        set_tests_properties(desktopupdater_portable_lifecycle PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 150)
+    endif ()
+endif ()
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND Python3_Interpreter_FOUND)
+    add_test(NAME desktopupdater_packaging COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/packaging_test.py")
+    add_executable(desktopupdater_portable_tests portable_test.cpp)
+    target_include_directories(desktopupdater_portable_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
+    target_link_libraries(desktopupdater_portable_tests PRIVATE HuxerUI::DesktopUpdater ${DESKTOPUPDATER_TEST_FRAMEWORK})
+    add_test(NAME desktopupdater_portable COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/portable_test.py" $<TARGET_FILE:desktopupdater_portable_tests>)
+    set_tests_properties(desktopupdater_portable PROPERTIES TIMEOUT 300)
+endif ()

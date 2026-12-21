@@ -55,6 +55,7 @@ private:
 };
 
 void TestLinuxCapabilitiesAndOriginDetection(const File& root) {
+  ScopedEnvVar clear_appdir("APPDIR", std::nullopt);
   {
     ScopedEnvVar clear_flatpak("FLATPAK_ID", std::nullopt);
     ScopedEnvVar clear_snap("SNAP", std::nullopt);
@@ -65,6 +66,8 @@ void TestLinuxCapabilitiesAndOriginDetection(const File& root) {
     CHECK(caps.architecture != Architecture::Unknown);
     CHECK(caps.can_check);
     CHECK(caps.can_download);
+    CHECK(caps.can_verify);
+    CHECK(!caps.can_install && !caps.can_restart && caps.installable_formats.empty());
     CHECK(!caps.can_verify_os_code_sign);
     CHECK(std::find(caps.supported_formats.begin(), caps.supported_formats.end(), PackageFormat::LinuxAppImage) !=
           caps.supported_formats.end());
@@ -101,6 +104,8 @@ void TestLinuxCapabilitiesAndOriginDetection(const File& root) {
     const auto caps = PlatformProbeCapabilities();
     CHECK(caps.install_origin == InstallOrigin::SelfManaged);
     CHECK(caps.can_install);
+    CHECK(caps.can_restart);
+    CHECK(caps.installable_formats == std::vector{PackageFormat::LinuxAppImage});
   }
 
   const auto free_bytes = PlatformAvailableDiskSpace(root);
@@ -108,7 +113,10 @@ void TestLinuxCapabilitiesAndOriginDetection(const File& root) {
 
   const File private_dir = root.Child("private-staging");
   CHECK(private_dir.CreateDirectories());
-  PlatformTightenDirectoryPermissions(private_dir);
+  CHECK(PlatformTightenDirectoryPermissions(private_dir));
+  auto alias = root.Child("alias");
+  std::filesystem::create_directory_symlink(private_dir.Path(), alias.Path());
+  CHECK(!PlatformTightenDirectoryPermissions(alias));
   struct stat st{};
   CHECK(stat(private_dir.Path().c_str(), &st) == 0);
   CHECK((st.st_mode & 0777) == 0700);

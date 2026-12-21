@@ -1,4 +1,5 @@
-#include "updater_internal.h"
+#include "native_package.h"
+#include "portable.h"
 
 #include <fcntl.h>
 #include <spawn.h>
@@ -144,25 +145,38 @@ UpdaterCapabilities PlatformProbeCapabilities() noexcept {
   };
   caps.can_check = true;
   caps.can_download = true;
+  caps.can_verify = true;
   caps.can_verify_os_code_sign = false;
 
-  if (std::getenv("FLATPAK_ID") != nullptr) {
+  if (std::getenv("FLATPAK_ID") || access("/.flatpak-info", F_OK) == 0) {
+    caps.linux_source = LinuxInstallSource::Flatpak;
     caps.install_origin = InstallOrigin::ExternallyManaged;
     caps.can_install = false;
     caps.unsupported_reason = "Application is managed by Flatpak";
     return caps;
   }
-  if (std::getenv("SNAP") != nullptr) {
+  if (std::getenv("SNAP") || std::getenv("SNAP_NAME")) {
+    caps.linux_source = LinuxInstallSource::Snap;
     caps.install_origin = InstallOrigin::ExternallyManaged;
     caps.can_install = false;
     caps.unsupported_reason = "Application is managed by Snap";
     return caps;
   }
 
-  if (const auto appimage = GetAppImagePath()) {
+  const auto exe = CurrentExePathLinux();
+  if (exe && ProbePackageOwner(caps, *exe, RunPackageCommand)) return caps;
+
+  // A child application launched from an AppImage can inherit its parent's environment.
+  const char* appdir = std::getenv("APPDIR");
+  if (const auto appimage = GetAppImagePath(); appimage && exe &&
+      (!appdir || !*appdir || exe->starts_with(std::string(appdir) + "/"))) {
+    caps.linux_source = LinuxInstallSource::AppImage;
     const std::filesystem::path p(*appimage);
     const std::filesystem::path parent = p.parent_path();
-    if (access(p.c_str(), W_OK) == 0 && access(parent.c_str(), W_OK) == 0) {
+    if (p.is_absolute() && HasElfMagic(File(*appimage)) &&
+        access(p.c_str(), W_OK) == 0 && access(parent.c_str(), W_OK) == 0) {
+      caps.installable_formats = {PackageFormat::LinuxAppImage};
+      caps.can_restart = true;
       caps.install_origin = InstallOrigin::SelfManaged;
       caps.can_install = true;
     } else {
@@ -173,24 +187,19 @@ UpdaterCapabilities PlatformProbeCapabilities() noexcept {
     return caps;
   }
 
-  if (const auto exe = CurrentExePathLinux()) {
-    if (exe->starts_with("/usr/") || exe->starts_with("/opt/")) {
-      caps.install_origin = InstallOrigin::ExternallyManaged;
-      caps.can_install = false;
-      caps.unsupported_reason = "Application appears to be installed via system package manager (deb/rpm)";
-      return caps;
-    }
-    const std::filesystem::path parent = std::filesystem::path(*exe).parent_path();
-    if (access(parent.c_str(), W_OK) == 0) {
+  if (exe) {
+    const auto parent = std::filesystem::path(*exe).parent_path();
+    if (access(parent.c_str(), W_OK) == 0 && !exe->starts_with("/nix/store/") &&
+        !exe->starts_with("/gnu/store/")) {
       caps.install_origin = InstallOrigin::SelfManaged;
-      caps.can_install = true;
+      caps.linux_source = LinuxInstallSource::Portable;
+      ProbePortable(caps, *exe);
       return caps;
     }
   }
-
-  caps.install_origin = InstallOrigin::ReadOnlyLocation;
-  caps.can_install = false;
-  caps.unsupported_reason = "Running executable location is not self-updatable";
+  caps.linux_source = LinuxInstallSource::External;
+  caps.install_origin = InstallOrigin::ExternallyManaged;
+  caps.unsupported_reason = "Unknown or externally managed executable, no confirmed package owner";
   return caps;
 }
 
@@ -200,8 +209,13 @@ std::optional<std::uint64_t> PlatformAvailableDiskSpace(const File& directory) n
   return static_cast<std::uint64_t>(st.f_bavail) * static_cast<std::uint64_t>(st.f_frsize);
 }
 
-void PlatformTightenDirectoryPermissions(const File& directory) noexcept {
-  chmod(directory.Path().c_str(), 0700);
+bool PlatformTightenDirectoryPermissions(const File& directory) noexcept {
+  int fd = open(directory.Path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct stat st{};
+  const bool ok = fstat(fd, &st) == 0 && st.st_uid == geteuid() && fchmod(fd, 0700) == 0;
+  close(fd);
+  return ok;
 }
 
 UpdateResult<PlatformVerificationResult> PlatformVerifyStagedPackage(
@@ -209,6 +223,11 @@ UpdateResult<PlatformVerificationResult> PlatformVerifyStagedPackage(
     const ReleaseInfo& release,
     const VerificationPolicy& policy,
     const File& staging_root) {
+  if (release.asset.format == PackageFormat::LinuxDeb || release.asset.format == PackageFormat::LinuxRpm) {
+    auto checked = CheckNativePackage(staged_file, release, CurrentExePathLinux().value_or(""), RunPackageCommand);
+    if (!checked.Succeeded()) return UpdateResult<PlatformVerificationResult>::Failure(checked.Error());
+    return UpdateResult<PlatformVerificationResult>::Success(PlatformVerificationResult{});
+  }
   if (release.asset.format == PackageFormat::LinuxAppImage) {
     if (!HasElfMagic(staged_file)) {
       return Fail<PlatformVerificationResult>(UpdateErrorCode::PackageInvalid,
@@ -219,19 +238,26 @@ UpdateResult<PlatformVerificationResult> PlatformVerifyStagedPackage(
   }
 
   if (release.asset.format == PackageFormat::TarGzip || release.asset.format == PackageFormat::PortableZip) {
-    const File verify_dir = staging_root.Child("verify-extract");
-    if (verify_dir.IsDirectory()) verify_dir.DeleteRecursively();
-    auto extracted = ExtractArchiveSafely(staged_file, verify_dir, policy.max_package_bytes);
-    verify_dir.DeleteRecursively();
-    if (!extracted.Succeeded()) return UpdateResult<PlatformVerificationResult>::Failure(extracted.Error());
-    return UpdateResult<PlatformVerificationResult>::Success(
-        PlatformVerificationResult{.os_signature_verified = false});
+    return VerifyPortable(staged_file, release, policy, staging_root);
   }
 
   return Fail<PlatformVerificationResult>(UpdateErrorCode::Unsupported, "Unsupported package format on Linux");
 }
 
 UpdateResult<void> PlatformLaunchHandoff(const PlatformHandoffRequest& request) {
+  const auto format = request.release.asset.format;
+  if (format == PackageFormat::PortableZip || format == PackageFormat::TarGzip) {
+    return LaunchPortable(request);
+  }
+  if (format == PackageFormat::LinuxDeb || format == PackageFormat::LinuxRpm) {
+    const auto exe = CurrentExePathLinux().value_or("");
+    auto result = CheckNativePackage(request.staged_file, request.release, exe, RunPackageCommand, &request);
+    if (result.Succeeded() && request.restart_scheduled && request.options.quit_application &&
+        request.options.relaunch_after_install) {
+      *request.restart_scheduled = ScheduleRelaunch(exe);
+    }
+    return result;
+  }
   if (request.release.asset.format != PackageFormat::LinuxAppImage) {
     return Fail<void>(UpdateErrorCode::Unsupported,
                       "Linux in-place atomic handoff currently requires PackageFormat::LinuxAppImage");
@@ -302,8 +328,18 @@ UpdateResult<void> PlatformLaunchHandoff(const PlatformHandoffRequest& request) 
 
 void PlatformCleanupBackup(const PersistedUpdateState& state) noexcept {
   if (state.backup_path.empty()) return;
-  std::error_code ec;
-  std::filesystem::remove_all(state.backup_path, ec);
+  try {
+    const std::filesystem::path path(state.backup_path);
+    if (path.filename().string().ends_with(".huxerui-backup")) {
+      if (PlatformProbeCapabilities().portable_root) return;
+      std::error_code ec;
+      if (std::filesystem::is_regular_file(path, ec)) std::filesystem::remove(path, ec);
+    } else if (state.status == PostUpdateStatus::Succeeded) {
+      ConfirmPortable(state);
+    }
+  } catch (...) {
+    // Leave an unverifiable backup untouched.
+  }
 }
 
 } // namespace huxerui::desktopupdater::detail

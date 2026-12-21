@@ -4,6 +4,7 @@
 import std;
 import mcpp;
 import huxerui.rules;
+import desktopupdater.packaging;
 
 int main() {
     const std::string_view os = mcpp::target_os();
@@ -15,8 +16,11 @@ int main() {
     } else if (os == "macos") {
         mcpp::source((root + "/platform/macos/src/updater_macos.cpp").c_str());
     } else if (os == "linux" && env != "android") {
+        mcpp::source((root + "/platform/linux/src/native_package.cpp").c_str());
+        mcpp::source((root + "/platform/linux/src/portable.cpp").c_str());
         mcpp::source((root + "/platform/linux/src/updater_linux.cpp").c_str());
     }
 
+    if (!huxerui::desktopupdater::packaging::provide()) return 1;
     return huxerui::rules::configure({}) ? 0 : 1;
 }

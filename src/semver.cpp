@@ -203,6 +203,8 @@ std::string_view ToString(PackageFormat format) noexcept {
     case PackageFormat::LinuxAppImage: return "linux_appimage";
     case PackageFormat::MacOsAppZip: return "macos_app_zip";
     case PackageFormat::PortableZip: return "portable_zip";
+    case PackageFormat::LinuxDeb: return "linux_deb";
+    case PackageFormat::LinuxRpm: return "linux_rpm";
     case PackageFormat::TarGzip: return "tar_gzip";
   }
   return "unknown";
