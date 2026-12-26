@@ -1,7 +1,11 @@
 [package]
-name     = "Lib-DesktopUpdater"
-version  = "0.1.0"
-standard = "c++23"
+namespace   = "huxerui"
+name        = "desktopupdater"
+version     = "0.1.0"
+standard    = "c++23"
+license     = "MIT"
+repo        = "https://github.com/HuxerUI/Lib-DesktopUpdater"
+description = "Cross-platform desktop auto-updater library for HuxerUI"
 
 # The library's public identity. huxerui.rules derives the resource namespace from it the way the CMake
 # declaration does, so both declarations project the same library. `name`, `id`, and `namespace` are the
@@ -12,19 +16,18 @@ resources = "resources"
 name      = "DesktopUpdater"
 id        = "org.huxerui.lib.desktopupdater"
 namespace = "huxerui::desktopupdater"
-# Keep the public import name DesktopUpdater while the package retains its Lib-DesktopUpdater identity.
 cpp_modules_gen = false
 
 [dependencies]
-huxerui.huxerui = { version = "0.9.5", override = true }
-huxerui.archive = { git = "https://github.com/HuxerUI/Lib-Archive.git", rev = "bd861363f8a7f9f3509d2e1889802edbe204e05d" }
+huxerui.huxerui = { version = "0.9.6", override = true }
+huxerui.archive = { git = "https://github.com/HuxerUI/Lib-Archive.git", rev = "b2138fc71b15f3e8d25c21bc63b3befe7a80a4e1" }
 
 [targets.huxerui_desktopupdater]
 kind = "lib"
 
 # The module an mcpp consumer imports; a CMake consumer includes the headers.
 [lib]
-path = "modules/DesktopUpdater.cppm"
+path = "modules/desktopupdater.cppm"
 
 [build]
 # huxerui.rules selects the sources and transforms composables.

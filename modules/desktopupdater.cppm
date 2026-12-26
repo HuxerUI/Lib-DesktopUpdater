@@ -5,7 +5,7 @@ module;
 #include <typeinfo>
 #include <huxerui/desktopupdater.h>
 
-export module DesktopUpdater;
+export module huxerui.desktopupdater;
 
 export import huxerui;
 

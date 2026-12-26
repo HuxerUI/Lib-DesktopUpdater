@@ -18,5 +18,5 @@ int main() {
         mcpp::source((root + "/platform/linux/src/updater_linux.cpp").c_str());
     }
 
-    return huxerui::rules::configure({}) ? 0 : 1;
+    return huxerui::rules::configure() ? 0 : 1;
 }

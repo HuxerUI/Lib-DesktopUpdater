@@ -65,7 +65,7 @@ if (NOT TARGET HuxerUI::Archive)
     huxerui_use_library(huxerui_desktopupdater
             TARGET HuxerUI::Archive
             URL "https://github.com/HuxerUI/Lib-Archive.git"
-            COMMIT "bd861363f8a7f9f3509d2e1889802edbe204e05d"
+            COMMIT "b2138fc71b15f3e8d25c21bc63b3befe7a80a4e1"
     )
 else ()
     huxerui_use_library(huxerui_desktopupdater TARGET HuxerUI::Archive)
