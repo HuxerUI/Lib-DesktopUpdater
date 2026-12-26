@@ -19,8 +19,8 @@ namespace = "huxerui::desktopupdater"
 cpp_modules_gen = false
 
 [dependencies]
-huxerui.huxerui = { version = "0.9.6", override = true }
-huxerui.archive = { git = "https://github.com/HuxerUI/Lib-Archive.git", rev = "b2138fc71b15f3e8d25c21bc63b3befe7a80a4e1" }
+huxerui.huxerui = "0.9.6"
+huxerui.archive = "0.1.2"
 
 [targets.huxerui_desktopupdater]
 kind = "lib"
